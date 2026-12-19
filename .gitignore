@@ -1,0 +1,25 @@
+__pycache__/
+*.pyc
+
+# SQLite
+*.db
+*.sqlite
+*.db-wal
+*.db-shm
+*.db-journal
+
+# Tokens and keys
+*.token
+*.key
+*.vk
+
+.env
+.env.*
+
+# Каталог данных: базы, кошельки, токены и ключи создаются только здесь
+var/
+*.sqlite3
+*.sqlite-*
+*.age
+*.pem
+*.log

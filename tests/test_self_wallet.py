@@ -328,22 +328,47 @@ class TestPayments(SelfWalletCase):
                          (200, {"credited": 0}))
         self.assertEqual(self.line_state(self.mid)[2], 0)
 
-    def test_at_most_64_stored_per_address(self):
-        items = [{"txid": TXID % i, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": D1}
+    def test_at_most_64_foreign_memo_stored_per_address(self):
+        items = [{"txid": TXID % i, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": "x"}
                  for i in range(1, 71)]
         self.assertEqual(self.call("POST", "/agent/payments", {"payments": items}, self.token),
                          (200, {"credited": 64}))
-        self.assertEqual(self.line_state(self.mid)[0], 64)
+        self.assertEqual(self.line_state(self.mid)[2], 64)
         self.assertEqual(self.call("POST", "/agent/payments", {"payments": items}, self.token),
                          (200, {"credited": 0}))
         self.assertEqual(self.line_state(self.mid)[2], 64)
 
     def test_batch_of_200(self):
-        items = [{"txid": TXID % i, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": D1}
+        items = [{"txid": TXID % i, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": "x"}
                  for i in range(1, 201)]
         self.assertEqual(self.call("POST", "/agent/payments", {"payments": items}, self.token),
                          (200, {"credited": 64}))
-        self.assertEqual(self.line_state(self.mid)[0], 64)  # дальше предела не хранится
+        self.assertEqual(self.line_state(self.mid)[2], 64)  # дальше предела не хранится
+
+    def test_dust_with_foreign_memo_cannot_block_real_payment(self):
+        dust = [{"txid": TXID % i, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": "x"}
+                for i in range(1, 66)]  # 65 штук: 65-й отбрасывается
+        self.assertEqual(self.call("POST", "/agent/payments", {"payments": dust}, self.token),
+                         (200, {"credited": 64}))
+        before = self.line_state(self.mid)[0]
+        real = [{"txid": TXID % 1000, "vout": 0, "address": "u1line", "amount_zat": 7, "memo": D1}]
+        self.assertEqual(self.call("POST", "/agent/payments", {"payments": real}, self.token),
+                         (200, {"credited": 1}))
+        self.assertEqual(self.line_state(self.mid)[0], before + 7)
+        extra = [{"txid": TXID % 2000, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": "x"}]
+        self.assertEqual(self.call("POST", "/agent/payments", {"payments": extra}, self.token),
+                         (200, {"credited": 0}))
+
+    def test_credit_payments_limit_is_1024(self):
+        c = self.conn()
+        with c:
+            for i in range(1, 1025):
+                c.execute("INSERT INTO payment(txid, output_index, machine_id, address, amount_zat,"
+                          " memo, seen) VALUES (?, 0, ?, 'u1line', 1, ?, 1)", (TXID % i, self.mid, D1))
+        c.close()
+        item = [{"txid": TXID % 5000, "vout": 0, "address": "u1line", "amount_zat": 1, "memo": D1}]
+        self.assertEqual(self.call("POST", "/agent/payments", {"payments": item}, self.token),
+                         (200, {"credited": 0}))
 
     def test_check_payments_makes_no_wallet_call(self):
         service.check_payments(self.db_path, self.wallet, NOW + 5)
@@ -410,13 +435,40 @@ class TestAllocation(SelfWalletCase):
         v, _ = self.register("uview-secret")
         self.add_deploy(v)
         self.add_deploy(s, address="u1sline", invoice="i2")
+        self.server.clock = lambda: NOW + 20  # счета не чаще раза в 10 с
         status, res = self.call("POST", "/deploys/%s/invoices" % D1, {"minutes": 30})
         self.assertEqual(status, 201, res)
         self.assertEqual([l["machine_id"] for l in res["invoice"]["lines"]], [v])
         self.add_addresses(token, "u1p1")
+        self.server.clock = lambda: NOW + 40
         status, res = self.call("POST", "/deploys/%s/invoices" % D1, {"minutes": 30})
         self.assertEqual(sorted(l["machine_id"] for l in res["invoice"]["lines"]), sorted([s, v]))
         self.assertEqual(self.pool(s), [("u1p1", 1)])
+
+    def test_busy_exit_does_not_burn_pool_addresses(self):
+        mid, token = self.register()
+        self.add_addresses(token, "u1p1", "u1p2")
+        self.add_deploy(mid, state="building", lines=False)
+        before = self.pool(mid)
+        service.make_invoices(self.db_path, self.wallet, NOW + 5)
+        self.assertEqual(self.invoice_lines(), [])
+        self.assertEqual(self.pool(mid), before)  # адреса остались свободными
+
+    def test_extension_rate_limit_takes_no_address(self):
+        mid, token = self.register()
+        self.add_addresses(token, "u1p1")
+        self.add_deploy(mid)  # счёт i1 создан в момент NOW
+        before = self.pool(mid)
+        path = "/deploys/%s/invoices" % D1
+        for later in (0, 5, 9):
+            self.server.clock = lambda later=later: NOW + later
+            self.assertEqual(self.call("POST", path, {"minutes": 30}),
+                             (429, {"error": "too many invoices"}))
+        self.assertEqual(self.pool(mid), before)
+        self.server.clock = lambda: NOW + 10
+        self.assertEqual(self.call("POST", path, {"minutes": 30})[0], 201)
+        self.server.clock = lambda: NOW + 15  # новый счёт тоже считается
+        self.assertEqual(self.call("POST", path, {"minutes": 30})[0], 429)
 
     def test_job_invoice_from_pool(self):
         mid, token = self.register()
@@ -439,6 +491,7 @@ class TestAllocation(SelfWalletCase):
     def test_extension_uses_pool_or_fails_like_wallet_down(self):
         mid, token = self.register()
         self.add_deploy(mid)
+        self.server.clock = lambda: NOW + 20  # счета не чаще раза в 10 с
         self.assertEqual(self.call("POST", "/deploys/%s/invoices" % D1, {"minutes": 30}),
                          (503, {"error": "wallet unavailable"}))
         self.add_addresses(token, "u1p1")

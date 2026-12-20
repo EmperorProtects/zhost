@@ -293,6 +293,11 @@ python3 -m zhost.agent register --price-zat-hour 60000 --base-url http://127.0.0
 python3 -m zhost.agent run
 ```
 
+Limits in this mode: the service stores at most 64 reported payments with a wrong memo
+and 1024 with the right memo per invoice address, and accepts one extension invoice
+per deploy per 10 seconds (HTTP 429 otherwise), so that nobody can use up a machine's
+stock of addresses.
+
 In this mode the agent takes fresh addresses from the owner's wallet and hands them to
 the service for invoices, and reports to the service only the payments that arrived at
 those addresses. The service holds no key for this machine and never asks a wallet
@@ -449,7 +454,14 @@ Other:
     machine address from `status` still works for them). Links inside an app must be
     relative, because the app is served under `/app/<public_id>/`.
   - Limits: response body up to 8 MB, buffered, no streaming and no WebSocket; 30 s for
-    a whole request; 16 requests in flight in total and 4 per deploy.
+    a whole request; 16 requests in flight in total and 4 per deploy. Only a fixed list
+    of response headers is passed on (content type, length, encoding, caching, range,
+    `Location`); everything else from the app is dropped.
+  - Known weak spots: the time to resolve a machine's host name is not inside the 30 s
+    limit; a visitor who reads a large answer very slowly holds a place for up to 30 s,
+    so 4 such connections block one app and 16 block the balancer; a wallet daemon
+    listening on a non-loopback address of the service host is not excluded as a
+    target (keep wallet daemons on loopback, as in this README).
   - The proxy connects only to `http://<host>` of a registered machine and the port its
     agent reported. It refuses link-local addresses, its own port, and loopback unless
     the service is started with `--allow-loopback-replicas` (needed when service and
@@ -520,8 +532,10 @@ the machine, closing outbound network access, quotas.
 - **Process:** Spec Kit (specification, then plan, then tasks; see
   `specs/001-private-zec-hosting/` and `.specify/memory/constitution.md`). Reviews and
   security checks by separate AI agents covered the base flow (deploy, payment,
-  extension); the self-wallet mode and the load balancer were each reviewed once and the
-  findings fixed, without a second review; the GPU job was not reviewed.
+  extension); the self-wallet mode, the load balancer and the public id were reviewed, the
+  findings fixed, and a second security review (which ran attacks against the code)
+  found nothing critical or high; its five cheaper findings were fixed and not
+  reviewed again. The GPU job was not reviewed.
 - **Third-party software:** `zecd` (wallet) and Docker are used as external programs;
   no third-party code is included in this repository.
 

@@ -155,7 +155,9 @@ MAX_ADDRESSES = 16  # адресов в одном запросе
 MAX_PAYMENTS = 200  # платежей в одном отчёте
 MAX_ADDRESS_LEN = 512  # как в схеме
 MAX_MEMO = 512
-MAX_PAYMENTS_PER_ADDRESS = 64  # платежей одной машины на один адрес, которые сервис хранит
+MAX_PAYMENTS_PER_ADDRESS = 64  # посторонних платежей (memo не равно номеру деплоя) на адрес
+MAX_CREDIT_PAYMENTS_PER_ADDRESS = 1024  # платежей с memo = номер деплоя на адрес
+INVOICE_MIN_INTERVAL = 10  # секунд между счетами одного деплоя по запросу
 _TXID = re.compile(r"[0-9a-fA-F]{64}")
 MAX_JOB_SECONDS = 300
 MAX_OUTPUT = 65536  # байт результата задачи
@@ -403,12 +405,12 @@ def _available(conn, deploy_id, replica):
 
 _PROXY_IN = ("Accept", "Accept-Language", "Accept-Encoding", "Content-Type",
              "User-Agent", "Range", "If-None-Match", "If-Modified-Since")
-# Заголовки ответа, которые не передаются: транспортные и те, что пишет сам сервис.
-_PROXY_DROP = {"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
-               "content-length", "server", "date",
-               # общий источник (origin) для всех приложений: куки и политики копии не пропускаем
-               "set-cookie", "service-worker-allowed", "clear-site-data",
-               "strict-transport-security", "content-security-policy", "x-content-type-options"}
+# Заголовки ответа, которые передаются клиенту; всё остальное (куки, политики, Link, Refresh,
+# Access-Control-*, Report-To, NEL, транспортные) отбрасывается: источник общий для всех приложений.
+# Content-Length только у HEAD (иначе длину ставит сервис), Location переписывается.
+_PROXY_OUT = {"content-type", "content-length", "content-encoding", "content-language",
+              "content-disposition", "content-range", "accept-ranges", "cache-control", "etag",
+              "last-modified", "expires", "vary", "location", "retry-after"}
 _PROXY_TARGET = re.compile(r"[\x21-\x7e]*")  # печатный ASCII без пробелов и управляющих
 
 
@@ -424,12 +426,41 @@ class _BodyError(Exception):
     """Ответ копии начался, но тело оборвано или больше PROXY_CAP."""
 
 
-def _address_ok(ip, allow_loopback):
-    if ip.version == 6 and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped  # ::ffff:127.0.0.1 проверяется как 127.0.0.1
-    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+_V4_REFUSED = (ipaddress.ip_network("0.0.0.0/8"), ipaddress.ip_network("240.0.0.0/4"))
+
+
+def _v4_ok(ip, allow_loopback):
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local or any(ip in n for n in _V4_REFUSED):
         return False
     return allow_loopback or not ip.is_loopback
+
+
+def _embedded_v4(ip):
+    """IPv4-адреса, встроенные в IPv6: отображённый, совместимый (::/96), NAT64, 6to4, Teredo."""
+    raw = ip.packed
+    out = []
+    if ip.ipv4_mapped is not None:
+        out.append(ip.ipv4_mapped)
+    elif raw[:12] == bytes(12) and ip != ipaddress.ip_address("::1"):
+        out.append(ipaddress.IPv4Address(raw[12:]))
+    elif raw[:12] == bytes.fromhex("0064ff9b0000000000000000"):
+        out.append(ipaddress.IPv4Address(raw[12:]))
+    elif raw[:2] == b"\x20\x02":
+        out.append(ipaddress.IPv4Address(raw[2:6]))
+    elif raw[:4] == b"\x20\x01\x00\x00":  # Teredo: адрес сервера и инвертированный клиента
+        out.append(ipaddress.IPv4Address(raw[4:8]))
+        out.append(ipaddress.IPv4Address(bytes(b ^ 0xff for b in raw[12:])))
+    return out
+
+
+def _address_ok(ip, allow_loopback):
+    if ip.version == 4:
+        return _v4_ok(ip, allow_loopback)
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return False
+    if ip.is_loopback and not allow_loopback:
+        return False
+    return all(_v4_ok(e, allow_loopback) for e in _embedded_v4(ip))
 
 
 def replica_target(base_url, port, own_port=None, allow_loopback=False, resolve=socket.getaddrinfo):
@@ -623,13 +654,13 @@ def _proxy_location(value, public_id, host_header):
 
 
 def _proxy_reply(method, status, answer, payload, public_id, host_header):
-    keep = {"content-length"} if method == "HEAD" else set()  # у HEAD длину говорит копия
     out = []
     for k, v in answer:
         low = k.lower()
-        if ((low in _PROXY_DROP and low not in keep) or low.startswith("proxy-")
-                or _HEADER_BAD.search(k) or _HEADER_BAD.search(v)):
+        if low not in _PROXY_OUT or _HEADER_BAD.search(k) or _HEADER_BAD.search(v):
             continue
+        if low == "content-length" and method != "HEAD":
+            continue  # у HEAD длину говорит копия, иначе она пересчитывается
         if low == "location":
             v = _proxy_location(v, public_id, host_header)
         out.append((k, v))
@@ -660,6 +691,15 @@ def deploys_report(req):
     return 200, {"from": inv["created"], "to": req.now, "machines": machines}
 
 
+def _check_invoice_rate(conn, deploy_id, now):
+    """Не чаще раза в INVOICE_MIN_INTERVAL: иначе номер деплоя позволяет вычерпать пул адресов.
+    Новейшим считается любой счёт деплоя, в том числе фоновый первый."""
+    last = conn.execute("SELECT max(created) FROM invoice WHERE deploy_id = ?",
+                        (deploy_id,)).fetchone()[0]
+    if last is not None and now - last < INVOICE_MIN_INTERVAL:
+        raise HttpError(429, "too many invoices")
+
+
 def invoices_extend(req):
     deploy_id = req.params["id"]
     conn = req.conn
@@ -669,12 +709,14 @@ def invoices_extend(req):
         raise HttpError(400, "bad minutes")
     if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
         raise HttpError(404, "not found")
+    _check_invoice_rate(conn, deploy_id, req.now)
     machines = _renewable_machines(conn, deploy_id, history=True)
     if not machines:
         raise HttpError(400, "no machines to invoice")
     own = _self_wallet_ids(conn)
     addresses = _addresses(_wallet(req), [m for m, _ in machines if m not in own])
     conn.execute("BEGIN IMMEDIATE")
+    _check_invoice_rate(conn, deploy_id, req.now)  # параллельный запрос мог успеть раньше
     machines = dict(_renewable_machines(conn, deploy_id, history=True))  # состояние могло смениться
     addresses = {m: a for m, a in addresses.items() if m in machines}
     for m in sorted(machines):
@@ -765,12 +807,21 @@ def agent_payments(req):
     for e in entries:
         # сохраняются только платежи на адреса строк счёта этой машины, не больше
         # MAX_PAYMENTS_PER_ADDRESS на адрес; остальное (мусор) отбрасывается
-        if req.conn.execute("SELECT 1 FROM invoice_line WHERE address = ? AND machine_id = ?",
-                            (e["address"], machine_id)).fetchone() is None:
+        line = req.conn.execute(
+            "SELECT i.deploy_id FROM invoice_line l JOIN invoice i ON i.id = l.invoice_id"
+            " WHERE l.address = ? AND l.machine_id = ?", (e["address"], machine_id)).fetchone()
+        if line is None:
             continue
+        # платежи с чужим memo (мусор любого, кто знает адрес) считаются отдельно от тех, что
+        # могут зачесться, иначе 64 дешёвых платежа вытеснили бы настоящий
         n = req.conn.execute("SELECT count(*) FROM payment WHERE machine_id = ? AND address = ?",
                              (machine_id, e["address"])).fetchone()[0]
-        if n >= MAX_PAYMENTS_PER_ADDRESS:
+        mine = e["memo"] == line["deploy_id"]
+        same = req.conn.execute(
+            "SELECT count(*) FROM payment WHERE machine_id = ? AND address = ?"
+            " AND memo IS %s ?" % ("" if mine else "NOT"),
+            (machine_id, e["address"], line["deploy_id"])).fetchone()[0]
+        if same >= (MAX_CREDIT_PAYMENTS_PER_ADDRESS if mine else MAX_PAYMENTS_PER_ADDRESS):
             continue
         credit_entries(req.conn, machine_id, [e], req.now)
         stored += req.conn.execute("SELECT count(*) FROM payment WHERE machine_id = ?"
@@ -1001,14 +1052,15 @@ def _invoice_one(conn, wallet, now, inv):
             # новый наблюдатель выдаёт адреса не сразу (до минуты); повтор на следующем шаге
             print("invoices: wallet not ready, will retry", file=sys.stderr, flush=True)
             return
+        if busy:
+            return  # до взятия адресов из пула: иначе они пометятся занятыми без строки счёта
         for m in sorted(prices):
             if m in own:  # пустой пул: машина остаётся без строки в этом счёте
                 address = _take_pool_address(conn, m)
                 if address is not None:
                     addresses[m] = address
-        if busy or not addresses:
-            if not busy:
-                print("invoices: no address available, will retry", file=sys.stderr, flush=True)
+        if not addresses:
+            print("invoices: no address available, will retry", file=sys.stderr, flush=True)
             return
         conn.execute("UPDATE invoice SET created = ?, expires = ? WHERE id = ?",
                      (now, now + INVOICE_TTL, inv["id"]))

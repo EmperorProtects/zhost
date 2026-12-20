@@ -1332,6 +1332,7 @@ class TestHandlers(ServiceTest):
         mid, token = self.register()
         self.seen(mid, token)
         did = self.deploy()
+        self.server.clock = lambda: int(time.time()) + 20  # не раньше 10 с после первого счёта
         path = f"/deploys/{did}/invoices"
         self.assertEqual(self.call("POST", path, {"minutes": 30})[0], 400)  # копия ещё assigned
         self.set_replica(token, did, "building")
@@ -1442,6 +1443,30 @@ class TestApp(ServiceTest):
         self.assertLessEqual(low, {"host", "accept", "accept-language", "accept-encoding",
                                    "content-type", "user-agent", "range",
                                    "if-none-match", "if-modified-since"})
+
+    def test_response_header_whitelist(self):
+        self.replica("m1", checks=[1])
+        allowed = [("Content-Type", "text/html"), ("Content-Encoding", "gzip"),
+                   ("Content-Language", "ru"), ("Content-Disposition", "inline"),
+                   ("Content-Range", "bytes 0-1/2"), ("Accept-Ranges", "bytes"),
+                   ("Cache-Control", "max-age=5"), ("ETag", '"e"'),
+                   ("Last-Modified", "Mon, 01 Jan 2024 00:00:00 GMT"),
+                   ("Expires", "Tue, 02 Jan 2024 00:00:00 GMT"), ("Vary", "Accept"),
+                   ("Retry-After", "5"), ("Location", "/z")]
+        dropped = [("Report-To", "x"), ("NEL", "x"), ("Content-Security-Policy-Report-Only", "x"),
+                   ("Refresh", "0;url=http://evil"), ("Access-Control-Allow-Origin", "*"),
+                   ("Link", "<x>; rel=preload"), ("Set-Cookie", "a=1"), ("X-Powered-By", "x"),
+                   ("Permissions-Policy", "x"), ("Cross-Origin-Opener-Policy", "x")]
+        self.fake.default = (200, allowed + dropped, b"x")
+        _, _, _, r = self.get()
+        got = {k.lower() for k, _ in r.getheaders()}
+        for k, _ in allowed:
+            self.assertIn(k.lower(), got, k)
+        for k, _ in dropped:
+            self.assertNotIn(k.lower(), got, k)
+        self.assertEqual(r.getheader("Content-Security-Policy"),
+                         "sandbox allow-scripts allow-forms allow-popups allow-modals")
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
 
     def test_response_headers(self):
         self.replica("m1", checks=[1])
@@ -1744,6 +1769,19 @@ class TestApp(ServiceTest):
         self.assertIsNotNone(t("http://h", 20001, allow_loopback=True, resolve=res("127.0.0.1")))
         self.assertIsNotNone(t("http://h", 20001, allow_loopback=True, resolve=res("::1")))
         self.assertIsNone(t("http://h", 20001, allow_loopback=True, resolve=res("169.254.1.1")))
+        # 0.0.0.0/8, 240.0.0.0/4 и широковещательный адрес; IPv6 со встроенным IPv4
+        for bad in ("0.0.0.1", "0.1.2.3", "255.255.255.255", "240.0.0.1", "::0.0.0.5",
+                    "64:ff9b::a9fe:a9fe", "2002:a9fe:a9fe::", "64:ff9b::0.0.0.1", "2002:0:1::",
+                    "2001:0:a9fe:a9fe::80ff:fffe", "::169.254.169.254", "::ffff:240.0.0.1"):
+            for flag in (False, True):
+                self.assertIsNone(t("http://h", 20001, allow_loopback=flag, resolve=res(bad)), (bad, flag))
+        for loop in ("::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001:0:a00:1::80ff:fffe"):
+            self.assertIsNone(t("http://h", 20001, resolve=res(loop)), loop)  # петля: по флагу
+            self.assertIsNotNone(t("http://h", 20001, allow_loopback=True, resolve=res(loop)), loop)
+        for ok in ("64:ff9b::a00:1", "2002:a00:1::", "2001:0:a00:1::f5ff:fffe"):
+            self.assertIsNotNone(t("http://h", 20001, resolve=res(ok)), ok)
+        self.assertIsNone(t("http://0.1", 20001))  # настоящее разрешение имени: 0.0.0.1
+        self.assertIsNone(t("http://0.0.0.1", 20001))
         self.assertIsNone(t("http://h", 20001, resolve=res("10.0.0.1", "169.254.1.1")))  # любой плохой
         self.assertIsNone(t("http://h", 20001, resolve=res()))
         self.assertIsNone(t("http://h", 20001, own_port=20001, resolve=res("10.0.0.1")))

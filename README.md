@@ -373,6 +373,14 @@ Scope of what was verified:
   one transaction, both copies answered and the single address alternated between
   them. This was a single run, not repeated testing; the Windows firewall had to be
   opened by hand for the app ports.
+- **Shares with one machine switched off** (two machines, one run): a 4-minute
+  period with the Linux machine stopped after 40 s gave 230 s / 3833 zatoshi to the
+  Windows machine and 40 s / 666 zatoshi to the Linux one; `status` showed the stopped
+  copy as not answering within 40 s while the single address kept answering; after a
+  further period with the Linux machine off all the time (0 s, share 0), the next
+  invoice listed the Windows machine only.
+- **Not done:** looking up a payment in a public testnet block explorer to confirm by
+  eye that nothing is visible there.
 - **Registering a machine twice with the same viewing key breaks its invoices.** The
   wallet daemon refuses the second import without an error to the service, so no
   invoice is ever issued for the new registration. This happened during the run and

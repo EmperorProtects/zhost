@@ -212,12 +212,14 @@ class Agent:
             pass
 
     def register(self, price_zat_hour, base_url, viewing_key, cpus, mem_mb, gpu, secret=None,
-                 gpu_power=0):
+                 gpu_power=0, zns_name=None):
         body = {"price_zat_hour": price_zat_hour, "base_url": base_url, "cpus": cpus,
                 "mem_mb": mem_mb, "gpu": bool(gpu), "gpu_power": gpu_power if gpu else 0,
                 "viewing_key": viewing_key}
         if secret:
             body["secret"] = secret
+        if zns_name:
+            body["zns_name"] = zns_name
         res = self._json("POST", "/machines", body, auth=False)
         if not isinstance(res, dict) or "machine_id" not in res or not res.get("token"):
             raise AgentError("bad register response")
@@ -489,6 +491,8 @@ def main(argv=None):
     r.add_argument("--gpu", action="store_true")
     r.add_argument("--gpu-power", type=int, choices=range(1, 1025), metavar="N",
                    help="мощность видеокарты 1..1024; без флага измеряется через nvidia-smi")
+    r.add_argument("--zns-name", help="ZNS-имя владельца (например kzgpu.zcash): адрес этого"
+                   " имени пойдёт в счета, если он выведен из ключа просмотра машины")
     r.add_argument("--state", default=DEFAULT_STATE)
     u = sub.add_parser("run")
     u.add_argument("--state", default=DEFAULT_STATE)
@@ -500,11 +504,14 @@ def main(argv=None):
         try:
             power = (a.gpu_power or detect_gpu_power()) if a.gpu else 0
             mid = agent.register(a.price_zat_hour, a.base_url, key, a.cpus, a.mem_mb, a.gpu,
-                                 os.environ.get("ZHOST_REGISTER_SECRET") or None, power)
+                                 os.environ.get("ZHOST_REGISTER_SECRET") or None, power,
+                                 a.zns_name)
         except AgentError as e:
             print("register failed: " + str(e), file=sys.stderr)
             return 1
         print("machine %s" % mid)
+        if a.zns_name:
+            print("zns name: pending check (GET /machines shows zns_status: verified/rejected)")
         return 0
     if not agent.state.get("token"):
         print("not registered", file=sys.stderr)

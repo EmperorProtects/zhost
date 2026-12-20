@@ -44,7 +44,7 @@ class DbTest(unittest.TestCase):
         names = {r["name"] for r in self.c.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertEqual(names, {"machine", "deploy", "replica", "invoice",
-                                 "invoice_line", "payment", "checks", "job"})
+                                 "invoice_line", "payment", "checks", "job", "machine_zns"})
 
     def test_no_ip_or_viewing_key_columns(self):
         for t in ("machine", "deploy", "replica", "invoice", "invoice_line",
@@ -366,18 +366,19 @@ class DbTest(unittest.TestCase):
         self.assertEqual(self.c.execute("SELECT amount_zat FROM invoice_line").fetchone()[0],
                          big)
 
-    def test_invoice_line_address_unique_across_invoices(self):
+    def test_invoice_line_address_unique_within_invoice(self):
+        # ZNS: адрес подтверждённого имени машины повторяется в её счетах; внутри одного
+        # счёта адрес по-прежнему уникален. Новые адреса остальных машин выдаёт кошелёк.
         self.machine()
         self.machine("m2", "b" * 64)
         self.deploy()
         self.invoice("i1")
         self.invoice("i2", 60, 5000, 6800)
         self.line("zs1a", 5, 0, "i1", "m1")
-        self.bad(self.line, "zs1a", 5, 0, "i2", "m1")  # тот же адрес в другом счёте
-        self.bad(self.line, "zs1a", 5, 0, "i2", "m2")
-        self.bad(self.line, "zs1a", 5, 0, "i1", "m2")
-        self.line("zs1b", 5, 0, "i2", "m1")  # тот же машина, другой счёт и адрес — можно
-        self.assertEqual(self.c.execute("SELECT count(*) FROM invoice_line").fetchone()[0], 2)
+        self.line("zs1a", 5, 0, "i2", "m1")  # тот же адрес в другом счёте (адрес ZNS-имени)
+        self.bad(self.line, "zs1a", 5, 0, "i1", "m2")  # две строки одного счёта с одним адресом
+        self.line("zs1b", 5, 0, "i2", "m2")
+        self.assertEqual(self.c.execute("SELECT count(*) FROM invoice_line").fetchone()[0], 3)
 
     def test_payment_duplicate_key_keeps_original(self):
         ins = ("INSERT INTO payment(txid, output_index, machine_id, address, amount_zat,"
@@ -441,7 +442,7 @@ class DbTest(unittest.TestCase):
             self.assertEqual(c2.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             names = {r[0] for r in c2.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
-            self.assertEqual(len(names), 8)
+            self.assertEqual(len(names), 9)
             c2.close()
             c3 = db.connect(p)
             self.assertEqual(c3.execute("SELECT count(*) FROM machine").fetchone()[0], 1)

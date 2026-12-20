@@ -8,6 +8,22 @@ import sqlite3
 # Длины считаются в байтах через CAST(... AS BLOB): length() и GLOB для текста
 # останавливаются на первом NUL-байте, и хвост прошёл бы без проверки.
 # Таблица проверок названа checks: слово check зарезервировано в SQL.
+#
+# ZNS: адрес строки счёта уникален только внутри счёта. Машина с подтверждённым ZNS-именем
+# (machine_zns.status = 'verified') получает в каждом счёте один и тот же адрес этого имени,
+# чтобы кошелёк заказчика (Zingo) мог проверить получателя по ZNS. Остальные машины
+# по-прежнему получают от кошелька новый адрес на каждую строку.
+INVOICE_LINE = """
+    invoice_id TEXT NOT NULL REFERENCES invoice(id),
+    machine_id TEXT NOT NULL REFERENCES machine(id),
+    address TEXT NOT NULL CHECK(address GLOB '[uz]*' AND length(CAST(address AS BLOB)) <= 512
+              AND instr(CAST(address AS BLOB), x'00') = 0),
+    amount_zat INTEGER NOT NULL CHECK(typeof(amount_zat) = 'integer' AND amount_zat BETWEEN 1 AND 2100000000000000),
+    received_zat INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(received_zat) = 'integer' AND received_zat BETWEEN 0 AND 2100000000000000),
+    PRIMARY KEY (invoice_id, machine_id),
+    UNIQUE(invoice_id, address)
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machine (
     id TEXT NOT NULL PRIMARY KEY,
@@ -56,16 +72,18 @@ CREATE TABLE IF NOT EXISTS invoice (
     created INTEGER NOT NULL CHECK(typeof(created) = 'integer'),
     expires INTEGER NOT NULL CHECK(typeof(expires) = 'integer' AND expires = created + 1800)
 );
-CREATE TABLE IF NOT EXISTS invoice_line (
-    invoice_id TEXT NOT NULL REFERENCES invoice(id),
-    machine_id TEXT NOT NULL REFERENCES machine(id),
-    address TEXT NOT NULL UNIQUE CHECK(address GLOB '[uz]*' AND length(CAST(address AS BLOB)) <= 512
-              AND instr(CAST(address AS BLOB), x'00') = 0),
-    amount_zat INTEGER NOT NULL CHECK(typeof(amount_zat) = 'integer' AND amount_zat BETWEEN 1 AND 2100000000000000),
-    received_zat INTEGER NOT NULL DEFAULT 0
-        CHECK(typeof(received_zat) = 'integer' AND received_zat BETWEEN 0 AND 2100000000000000),
-    PRIMARY KEY (invoice_id, machine_id)
+CREATE TABLE IF NOT EXISTS invoice_line (@INVOICE_LINE@);
+CREATE TABLE IF NOT EXISTS machine_zns (
+    machine_id TEXT NOT NULL PRIMARY KEY REFERENCES machine(id),
+    name TEXT NOT NULL CHECK(typeof(name) = 'text' AND length(name) BETWEEN 1 AND 63
+              AND name NOT GLOB '*[^a-z0-9]*'),
+    address TEXT NOT NULL CHECK(address GLOB '[uz]*' AND length(CAST(address AS BLOB)) <= 512
+              AND address NOT GLOB '*[^A-Za-z0-9]*'),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'verified', 'rejected')),
+    since INTEGER NOT NULL CHECK(typeof(since) = 'integer')
 );
+CREATE UNIQUE INDEX IF NOT EXISTS machine_zns_verified ON machine_zns(address)
+    WHERE status = 'verified';
 CREATE TABLE IF NOT EXISTS job (
     deploy_id TEXT NOT NULL PRIMARY KEY REFERENCES deploy(id),
     machine_id TEXT NOT NULL REFERENCES machine(id),
@@ -97,7 +115,34 @@ CREATE TABLE IF NOT EXISTS checks (
     ts INTEGER NOT NULL CHECK(typeof(ts) = 'integer'),
     ok INTEGER NOT NULL CHECK(typeof(ok) = 'integer' AND ok IN (0, 1))
 );
-"""
+""".replace("@INVOICE_LINE@", INVOICE_LINE)
+
+_LINE_UNIQUE = "UNIQUE(invoice_id, address)"
+
+
+def _migrate_invoice_line(conn):
+    """База до ZNS: адрес строки был UNIQUE по всей таблице. Пересоздать таблицу с новым
+    ограничением, сохранив строки (машины и их наблюдатели в кошельке остаются: тот же
+    ключ просмотра второй раз не зарегистрировать)."""
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table'"
+                       " AND name = 'invoice_line'").fetchone()
+    if row is None or _LINE_UNIQUE in row["sql"]:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table'"
+                           " AND name = 'invoice_line'").fetchone()
+        if _LINE_UNIQUE not in row["sql"]:  # другой процесс мог успеть раньше
+            conn.execute("CREATE TABLE invoice_line_new (%s)" % INVOICE_LINE)
+            conn.execute("INSERT INTO invoice_line_new(invoice_id, machine_id, address,"
+                         " amount_zat, received_zat) SELECT invoice_id, machine_id, address,"
+                         " amount_zat, received_zat FROM invoice_line")
+            conn.execute("DROP TABLE invoice_line")
+            conn.execute("ALTER TABLE invoice_line_new RENAME TO invoice_line")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def connect(path):
@@ -110,4 +155,9 @@ def connect(path):
     if not any(r["name"] == "gpu_power" for r in conn.execute("PRAGMA table_info(machine)")):
         conn.close()
         raise RuntimeError("база старой схемы (нет machine.gpu_power): создайте её заново")
+    try:
+        _migrate_invoice_line(conn)
+    except BaseException:
+        conn.close()
+        raise
     return conn

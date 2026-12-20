@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 from urllib.parse import parse_qs
 
-from zhost import db, shares
+from zhost import db, shares, zip321, zns
 from zhost.wallet import Wallet, WalletError
 
 SMALL_BODY = 64 * 1024
@@ -155,12 +155,26 @@ def _new_id():
     return secrets.token_hex(16)
 
 
-def _addresses(wallet, machine_ids):
-    """Новые адреса машин {machine_id: address}; вызывать вне транзакции."""
+def _addresses(wallet, machine_ids, fixed=None):
+    """Адреса машин {machine_id: address}; вызывать вне транзакции. fixed: {machine_id: адрес
+    подтверждённого ZNS-имени} - такой машине новый адрес не нужен."""
+    fixed = fixed or {}
     try:
-        return {m: wallet.new_address(m) for m in machine_ids}
+        return {m: fixed.get(m) or wallet.new_address(m) for m in machine_ids}
     except WalletError:
         raise HttpError(503, "wallet unavailable") from None
+
+
+def _verified_zns(conn):
+    """{machine_id: (имя без .zcash, адрес)} машин с подтверждённым ZNS-именем."""
+    return {r["machine_id"]: (r["name"], r["address"]) for r in conn.execute(
+        "SELECT machine_id, name, address FROM machine_zns WHERE status = 'verified'")}
+
+
+def _fixed_addresses(conn, machine_ids):
+    """{machine_id: адрес ZNS-имени} для машин из machine_ids с подтверждённым именем."""
+    zns_rows = _verified_zns(conn)
+    return {m: zns_rows[m][1] for m in machine_ids if m in zns_rows}
 
 
 def _last_invoice(conn, deploy_id):
@@ -212,12 +226,39 @@ def _write_lines(conn, invoice_id, minutes, addresses, prices):
             (invoice_id, machine_id, address, shares.amount_zat(prices[machine_id], minutes)))
 
 
-def _invoice_dict(conn, row):
+def _invoice_dict(conn, row, now):
+    """Счёт для ответа. Строка машины с подтверждённым ZNS-именем, у которой адрес совпадает
+    с адресом имени, получает zns_name. zip321_uri - ссылка на оплату остатка всех строк
+    одной транзакцией (memo = номер деплоя, label = zns_name); None, если платить нечего
+    или счёт истёк (клиент тоже отказывается платить по истёкшему счёту)."""
     lines = conn.execute(
         "SELECT machine_id, address, amount_zat, received_zat FROM invoice_line"
         " WHERE invoice_id = ? ORDER BY machine_id", (row["id"],)).fetchall()
+    names = _verified_zns(conn)
+    out, payments = [], []
+    for r in lines:
+        item = dict(r)
+        z = names.get(r["machine_id"])
+        label = zns.display(z[0]) if z is not None and z[1] == r["address"] else None
+        if label is not None:
+            item["zns_name"] = label
+        out.append(item)
+        due = r["amount_zat"] - r["received_zat"]
+        if due > 0:
+            payments.append((r["address"], due, row["deploy_id"], label))
+    uri = None
+    if payments and row["expires"] > now:
+        try:
+            uri = zip321.build(payments)
+        except ValueError:  # больше 16 получателей: такой счёт и клиент платить откажется
+            uri = None
     return {"id": row["id"], "minutes": row["minutes"], "expires": row["expires"],
-            "lines": [dict(r) for r in lines]}
+            "lines": out, "zip321_uri": uri}
+
+
+def _resolver(req):
+    resolver = req.settings.get("zns")
+    return resolver if resolver is not None else zns.Resolver(req.settings.get("zns_urls"))
 
 
 def machines_register(req):
@@ -249,8 +290,24 @@ def machines_register(req):
         raise HttpError(400, "bad gpu_power")
     if not (isinstance(vk, str) and 1 <= len(vk) <= 2048):
         raise HttpError(400, "bad viewing_key")
+    zns_bare = None
+    if data.get("zns_name") is not None:
+        try:
+            zns_bare = zns.normalize(data["zns_name"])
+        except ValueError:
+            raise HttpError(400, "bad zns_name") from None
     if req.conn.execute("SELECT count(*) FROM machine").fetchone()[0] >= MAX_MACHINES:
         raise HttpError(400, "too many machines")
+    zns_address = None
+    if zns_bare is not None:  # сеть: до кошелька, чтобы отказ не оставил лишнего наблюдателя
+        try:
+            zns_address = _resolver(req).resolve(zns_bare)
+        except zns.NotShielded:
+            raise HttpError(400, "zns address not shielded") from None
+        except zns.ZnsError:
+            raise HttpError(503, "zns unavailable") from None
+        if zns_address is None:
+            raise HttpError(400, "zns name not found")
     machine_id = _new_id()
     try:
         _wallet(req).create_watch_account(machine_id, vk)
@@ -264,16 +321,33 @@ def machines_register(req):
         "INSERT INTO machine(id, token_hash, price_zat_hour, base_url, cpus, mem_mb, gpu,"
         " gpu_power, wallet_account, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
         (machine_id, token_hash(token), price, url, cpus, mem, gpu, gpu_power))
-    return 201, {"machine_id": machine_id, "token": token}
+    if zns_bare is None:
+        return 201, {"machine_id": machine_id, "token": token}
+    # Адрес имени попадёт в счета только после verify_zns: он должен принадлежать ключу
+    # просмотра этой машины, иначе платёж заказчика не засчитается.
+    req.conn.execute("INSERT INTO machine_zns(machine_id, name, address, status, since)"
+                     " VALUES (?, ?, ?, 'pending', ?)", (machine_id, zns_bare, zns_address, req.now))
+    return 201, {"machine_id": machine_id, "token": token,
+                 "zns_name": zns.display(zns_bare), "zns_status": "pending"}
 
 
 def machines_list(req):
     rows = req.conn.execute(
         "SELECT id, price_zat_hour, cpus, mem_mb, gpu, gpu_power, last_seen FROM machine"
         " ORDER BY id")
-    return 200, [{"id": r["id"], "price_zat_hour": r["price_zat_hour"], "cpus": r["cpus"],
-                  "mem_mb": r["mem_mb"], "gpu": r["gpu"], "gpu_power": r["gpu_power"],
-                  "online": req.now - r["last_seen"] <= ONLINE_WINDOW} for r in rows]
+    names = {r["machine_id"]: r for r in req.conn.execute(
+        "SELECT machine_id, name, status FROM machine_zns")}
+    out = []
+    for r in rows:
+        item = {"id": r["id"], "price_zat_hour": r["price_zat_hour"], "cpus": r["cpus"],
+                "mem_mb": r["mem_mb"], "gpu": r["gpu"], "gpu_power": r["gpu_power"],
+                "online": req.now - r["last_seen"] <= ONLINE_WINDOW}
+        z = names.get(r["id"])
+        if z is not None:  # поля есть только у машин, зарегистрированных с zns_name
+            item["zns_name"] = zns.display(z["name"])
+            item["zns_status"] = z["status"]
+        out.append(item)
+    return 200, out
 
 
 def _check_archive(body):
@@ -323,7 +397,7 @@ def deploys_status(req):
                       else "%s:%d" % (r["base_url"], r["host_port"]),
                       "paid_until": r["paid_until"], "error": r["error"],
                       "available": _available(conn, deploy_id, r)} for r in replicas],
-        "invoice": None if inv is None else _invoice_dict(conn, inv),
+        "invoice": None if inv is None else _invoice_dict(conn, inv, req.now),
     }
 
 
@@ -389,7 +463,8 @@ def invoices_extend(req):
     machines = _renewable_machines(conn, deploy_id, history=True)
     if not machines:
         raise HttpError(400, "no machines to invoice")
-    addresses = _addresses(_wallet(req), [m for m, _ in machines])
+    ids = [m for m, _ in machines]
+    addresses = _addresses(_wallet(req), ids, _fixed_addresses(conn, ids))
     conn.execute("BEGIN IMMEDIATE")
     machines = dict(_renewable_machines(conn, deploy_id, history=True))  # состояние могло смениться
     addresses = {m: a for m, a in addresses.items() if m in machines}
@@ -401,7 +476,7 @@ def invoices_extend(req):
                  (invoice_id, deploy_id, minutes, req.now, req.now + INVOICE_TTL))
     _write_lines(conn, invoice_id, minutes, addresses, machines)
     row = conn.execute("SELECT * FROM invoice WHERE id = ?", (invoice_id,)).fetchone()
-    return 201, {"invoice": _invoice_dict(conn, row)}
+    return 201, {"invoice": _invoice_dict(conn, row, req.now)}
 
 
 def agent_jobs(req):
@@ -497,7 +572,7 @@ def jobs_status(req):
     return 200, {"job_id": job_id, "state": j["state"], "machine_id": j["machine_id"],
                  "power": j["power"], "seconds": j["seconds"],
                  "price_zat_hour": j["price_zat_hour"], "cost_zat": cost,
-                 "invoice": None if inv is None else _invoice_dict(conn, inv),
+                 "invoice": None if inv is None else _invoice_dict(conn, inv, req.now),
                  "output": output}
 
 
@@ -555,7 +630,8 @@ def make_job_invoices(db_path, wallet, now):
         for j in pending:
             try:
                 amount = shares.job_cost_zat(j["power"], j["seconds"], j["price_zat_hour"])
-                address = wallet.new_address(j["machine_id"])
+                fixed = _fixed_addresses(conn, [j["machine_id"]])
+                address = fixed.get(j["machine_id"]) or wallet.new_address(j["machine_id"])
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     if conn.execute("SELECT 1 FROM invoice WHERE deploy_id = ?",
@@ -605,11 +681,12 @@ def make_invoices(db_path, wallet, now):
 
 def _invoice_one(conn, wallet, now, inv):
     machines = _renewable_machines(conn, inv["deploy_id"])
+    fixed = _fixed_addresses(conn, [m for m, _ in machines])
     addresses = {}
     failed = False
     for m, _ in machines:
         try:
-            addresses[m] = wallet.new_address(m)
+            addresses[m] = fixed.get(m) or wallet.new_address(m)
         except WalletError:
             failed = True
     if failed and (not addresses or now - inv["deploy_created"] <= BUILD_DEADLINE):
@@ -665,10 +742,21 @@ def _credit(conn, machine_id, e, now):
         (e["txid"], e["output_index"], machine_id, e["address"], amount, e["memo"], now))
     if cur.rowcount != 1:
         return  # этот платёж уже учтён
+    # Строка счёта: адрес выхода и memo = номер деплоя. Адрес ZNS-имени повторяется во всех
+    # счетах машины, поэтому строку выбирает memo, а из нескольких берётся самая новая
+    # (её показывают status и ссылка ZIP-321). zecd пишет в listtransactions не тот адрес,
+    # что набрал плательщик, а адрес из одного Orchard-получателя; для адреса имени из
+    # нескольких получателей строки не совпадут, поэтому строку с адресом имени машины
+    # находим по memo. Выход виден только ключу этой машины, значит деньги её.
+    zns_row = conn.execute("SELECT address FROM machine_zns WHERE machine_id = ?"
+                           " AND status = 'verified'", (machine_id,)).fetchone()
     line = conn.execute(
         "SELECT l.invoice_id, l.amount_zat, l.received_zat, i.deploy_id FROM invoice_line l"
-        " JOIN invoice i ON i.id = l.invoice_id WHERE l.address = ? AND l.machine_id = ?",
-        (e["address"], machine_id)).fetchone()
+        " JOIN invoice i ON i.id = l.invoice_id WHERE l.machine_id = ? AND i.deploy_id = ?"
+        " AND (l.address = ? OR l.address = ?)"
+        " ORDER BY l.address = ? DESC, i.created DESC, i.rowid DESC LIMIT 1",
+        (machine_id, e["memo"], e["address"], zns_row["address"] if zns_row else None,
+         e["address"])).fetchone()
     if line is None or e["memo"] != line["deploy_id"]:
         return
     received = line["received_zat"] + amount
@@ -687,6 +775,44 @@ def _credit(conn, machine_id, e, now):
         new = shares.new_paid_until(now, paid_until, received, line["amount_zat"], price)
     conn.execute("UPDATE replica SET paid_until = ? WHERE deploy_id = ? AND machine_id = ?",
                  (new, line["deploy_id"], machine_id))
+
+
+ZNS_VERIFY_WINDOW = 600  # секунд после регистрации, пока "не мой адрес" может значить "ключ ещё не подхвачен"
+
+
+def verify_zns(db_path, wallet, now):
+    """Фоновый шаг: проверить, что адрес ZNS-имени машины выведен из её ключа просмотра.
+
+    Только тогда адрес имени идёт в счета: иначе заказчик заплатил бы на адрес, которого
+    ключ машины не видит, и платёж не засчитался бы. verified - кошелёк подтвердил адрес;
+    rejected - кошелёк машины уже работает (выдаёт адреса), прошло ZNS_VERIFY_WINDOW секунд,
+    а адрес так и не её. Такая машина работает дальше с новым адресом на каждый счёт."""
+    conn = db.connect(db_path)
+    try:
+        rows = conn.execute("SELECT machine_id, address, since FROM machine_zns"
+                            " WHERE status = 'pending' ORDER BY machine_id").fetchall()
+        for r in rows:
+            try:
+                if wallet.owns_address(r["machine_id"], r["address"]):
+                    status = "verified"
+                elif now - r["since"] > ZNS_VERIFY_WINDOW:
+                    wallet.new_address(r["machine_id"])  # WalletError: кошелёк не готов, ждём
+                    status = "rejected"
+                else:
+                    continue
+            except (WalletError, ValueError):
+                continue
+            for attempt in (status, "rejected"):
+                try:
+                    with conn:
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("UPDATE machine_zns SET status = ? WHERE machine_id = ?"
+                                     " AND status = 'pending'", (attempt, r["machine_id"]))
+                    break
+                except sqlite3.IntegrityError:  # адрес уже подтверждён у другой машины
+                    continue
+    finally:
+        conn.close()
 
 
 HEALTH_TIMEOUT = 3  # секунд на один запрос к копии
@@ -759,7 +885,7 @@ def check_health(db_path, now, fetch=None):
 def _background(db_path, wallet, clock):
     last_health = None
     while True:
-        for step in (make_invoices, make_job_invoices, check_payments):
+        for step in (verify_zns, make_invoices, make_job_invoices, check_payments):
             try:
                 step(db_path, wallet, clock())
             except Exception as e:  # текст исключения не печатаем: там могут быть адреса и ключи
@@ -1000,7 +1126,7 @@ class Server(ThreadingHTTPServer):
         print(f"connection error: {sys.exc_info()[0].__name__}", file=sys.stderr)
 
 
-def make_server(db_path, host, port, wallet_url, register_secret=None):
+def make_server(db_path, host, port, wallet_url, register_secret=None, zns_urls=None):
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -1012,6 +1138,8 @@ def make_server(db_path, host, port, wallet_url, register_secret=None):
     server.settings = {"wallet_url": wallet_url}
     if register_secret:
         server.settings["register_secret"] = register_secret
+    if zns_urls:
+        server.settings["zns_urls"] = tuple(zns_urls)
     return server
 
 
@@ -1024,13 +1152,23 @@ def main(argv=None):
                    help="адрес HTTP-интерфейса кошелька (или переменная ZHOST_WALLET)")
     p.add_argument("--register-secret", default=os.environ.get("ZHOST_REGISTER_SECRET"),
                    help="секрет регистрации машин (или переменная ZHOST_REGISTER_SECRET)")
+    p.add_argument("--zns-url", action="append",
+                   help="адрес резолвера ZNS, можно несколько (или ZHOST_ZNS_URL через запятую);"
+                        " по умолчанию testnet: %s" % ", ".join(zns.DEFAULT_URLS))
     args = p.parse_args(argv)
     if not args.wallet:
         p.error("--wallet or ZHOST_WALLET is required")
+    zns_urls = args.zns_url or [u.strip() for u in os.environ.get("ZHOST_ZNS_URL", "").split(",")
+                                if u.strip()] or None
+    try:
+        zns.Resolver(zns_urls)
+    except ValueError:
+        p.error("--zns-url must be http(s)")
     if not args.register_secret:
         print("warning: machine registration is open (set ZHOST_REGISTER_SECRET)",
               file=sys.stderr, flush=True)
-    server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None)
+    server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None,
+                         zns_urls)
     threading.Thread(target=_background, args=(args.db, Wallet(args.wallet), server.clock),
                      daemon=True).start()
     print(f"listening on {args.host}:{server.server_address[1]}", flush=True)

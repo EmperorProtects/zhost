@@ -162,7 +162,7 @@ class DbTest(unittest.TestCase):
         expected = {
             "machine": ["id", "token_hash", "price_zat_hour", "base_url", "cpus", "mem_mb",
                         "gpu", "gpu_power", "wallet_account", "self_wallet", "last_seen"],
-            "deploy": ["id", "archive", "port", "created"],
+            "deploy": ["id", "archive", "port", "created", "public_id"],
             "replica": ["deploy_id", "machine_id", "state", "host_port", "error",
                         "paid_until"],
             "invoice": ["id", "deploy_id", "minutes", "created", "expires"],
@@ -575,6 +575,29 @@ class JobSchemaTest(unittest.TestCase):
             c.close()
             with self.assertRaises(RuntimeError):
                 db.connect(p)
+
+    def test_old_schema_without_public_id(self):
+        import re
+        old = re.sub(r",\n    public_id TEXT.*?x'00'\) = 0\)", "", db.SCHEMA, flags=re.S)
+        self.assertNotIn("public_id", old)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "old.db")
+            c = sqlite3.connect(p)
+            c.executescript(old)
+            c.close()
+            with self.assertRaises(RuntimeError):
+                db.connect(p)
+
+    def test_public_id_constraints(self):
+        self.deploy("1" * 32)
+        for bad in ("X" * 32, "a" * 31, "a" * 32 + "0", "a" * 31 + "\x00"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    self.c.execute("UPDATE deploy SET public_id = ?", (bad,))
+        self.deploy("2" * 32)
+        with self.assertRaises(sqlite3.IntegrityError):  # UNIQUE
+            self.c.execute("UPDATE deploy SET public_id = (SELECT public_id FROM deploy WHERE id = ?)"
+                           " WHERE id = ?", ("1" * 32, "2" * 32))
 
 if __name__ == "__main__":
     unittest.main()

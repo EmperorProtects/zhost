@@ -46,7 +46,11 @@ CREATE TABLE IF NOT EXISTS deploy (
         CHECK(typeof(archive) = 'blob' AND length(archive) <= 20971520),
     port INTEGER NOT NULL DEFAULT 8080
         CHECK(typeof(port) = 'integer' AND port BETWEEN 1 AND 65535),
-    created INTEGER NOT NULL CHECK(typeof(created) = 'integer')
+    created INTEGER NOT NULL CHECK(typeof(created) = 'integer'),
+    public_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
+        CHECK(typeof(public_id) = 'text' AND length(public_id) = 32
+              AND public_id NOT GLOB '*[^0-9a-f]*'
+              AND instr(CAST(public_id AS BLOB), x'00') = 0)
 );
 CREATE TABLE IF NOT EXISTS replica (
     deploy_id TEXT NOT NULL REFERENCES deploy(id),
@@ -123,4 +127,7 @@ def connect(path):
     if not any(r["name"] == "self_wallet" for r in conn.execute("PRAGMA table_info(machine)")):
         conn.close()
         raise RuntimeError("база старой схемы (нет machine.self_wallet): создайте её заново")
+    if not any(r["name"] == "public_id" for r in conn.execute("PRAGMA table_info(deploy)")):
+        conn.close()
+        raise RuntimeError("база старой схемы (нет deploy.public_id): создайте её заново")
     return conn

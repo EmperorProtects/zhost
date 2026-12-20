@@ -16,6 +16,7 @@ from zhost.wallet import PaymentPending, WalletError
 
 PASSWORD = "s3cretpass"
 DID = "ab" * 16
+PUB = "cd" * 16  # публичный номер единого адреса: не равен номеру деплоя
 OPID = "opid-1234-abcd"
 TXID = "cd" * 32
 ADDR1 = "utest1aaaa"
@@ -132,7 +133,7 @@ class CliTest(unittest.TestCase):
 
     def deploy_state(self, inv, replicas=None):
         self.route("GET", "/deploys/" + DID, {
-            "deploy_id": DID, "replicas": replicas or [], "invoice": inv})
+            "deploy_id": DID, "public_id": PUB, "replicas": replicas or [], "invoice": inv})
 
     # deploy
 
@@ -145,7 +146,7 @@ class CliTest(unittest.TestCase):
             os.symlink(outside, os.path.join(d, "link.txt"))
         except (OSError, NotImplementedError):
             pass
-        self.route("POST", "/deploys", {"deploy_id": DID}, 201)
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
         self.deploy_state(invoice([line("m1", ADDR1, 150_000_000), line("m2", ADDR2, 50_000_000)]))
         code, out, err = self.run_cli("deploy", d, "--minutes", "60", "--port", "9000")
         self.assertEqual(code, 0, err)
@@ -163,9 +164,10 @@ class CliTest(unittest.TestCase):
 
     def test_deploy_waits_for_invoice(self):
         d = self.project()
-        self.route("POST", "/deploys", {"deploy_id": DID}, 201)
-        answers = [{"deploy_id": DID, "replicas": [{"state": "building"}], "invoice": None},
-                   {"deploy_id": DID, "replicas": [], "invoice": invoice([line("m1", ADDR1, 5)])}]
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
+        answers = [{"deploy_id": DID, "public_id": PUB, "replicas": [{"state": "building"}], "invoice": None},
+                   {"deploy_id": DID, "public_id": PUB, "replicas": [],
+                    "invoice": invoice([line("m1", ADDR1, 5)])}]
         self.route("GET", "/deploys/" + DID, lambda: answers.pop(0))
         code, out, err = self.run_cli("deploy", d, "--minutes", "5")
         self.assertEqual(code, 0, err)
@@ -174,7 +176,7 @@ class CliTest(unittest.TestCase):
 
     def test_deploy_no_wait(self):
         d = self.project()
-        self.route("POST", "/deploys", {"deploy_id": DID}, 201)
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
         code, out, _ = self.run_cli("deploy", d, "--minutes", "5", "--no-wait")
         self.assertEqual(code, 0)
         self.assertIn(DID, out)
@@ -182,7 +184,7 @@ class CliTest(unittest.TestCase):
 
     def test_deploy_all_failed(self):
         d = self.project()
-        self.route("POST", "/deploys", {"deploy_id": DID}, 201)
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
         self.deploy_state(None, [{"machine_id": "m1", "state": "failed", "error": "сломался шаг 3"}])
         code, out, err = self.run_cli("deploy", d, "--minutes", "5")
         self.assertEqual(code, 1)
@@ -269,7 +271,7 @@ class CliTest(unittest.TestCase):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w") as f:
                 f.write("secret")
-        self.route("POST", "/deploys", {"deploy_id": DID}, 201)
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
         code, _, err = self.run_cli("deploy", d, "--minutes", "5", "--no-wait")
         self.assertEqual(code, 0, err)
         self.assertIn("12", err)
@@ -373,7 +375,21 @@ class CliTest(unittest.TestCase):
         self.deploy_state(None, [])
         code, out, err = self.run_cli("status", DID)
         self.assertEqual(code, 0, err)
-        self.assertIn("Единый адрес: %s/app/%s" % (os.environ["ZHOST_SERVICE"], DID), out)
+        line = [l for l in out.splitlines() if l.startswith("Единый адрес")]
+        self.assertEqual(line, ["Единый адрес: %s/app/%s" % (os.environ["ZHOST_SERVICE"], PUB)])
+        self.assertNotIn(DID, line[0])
+
+    def test_deploy_prints_unified_address(self):
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
+        code, out, err = self.run_cli("deploy", self.project(), "--minutes", "5", "--no-wait")
+        self.assertEqual(code, 0, err)
+        line = [l for l in out.splitlines() if l.startswith("Единый адрес")]
+        self.assertEqual(line, ["Единый адрес: %s/app/%s" % (os.environ["ZHOST_SERVICE"], PUB)])
+
+    def test_bad_public_id_rejected(self):
+        self.route("GET", "/deploys/" + DID, {"deploy_id": DID, "replicas": [], "invoice": None})
+        code, out, err = self.run_cli("status", DID)
+        self.assertEqual(code, 1)
 
     # разовые задачи на GPU
 

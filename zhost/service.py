@@ -354,8 +354,9 @@ def deploys_create(req):
     if not machines:
         raise HttpError(400, "no machines online")
     deploy_id = _new_id()
-    req.conn.execute("INSERT INTO deploy(id, archive, port, created) VALUES (?, ?, ?, ?)",
-                     (deploy_id, req.body, int(qp), req.now))
+    public_id = secrets.token_hex(16)  # адрес приложения; не выводится из номера деплоя
+    req.conn.execute("INSERT INTO deploy(id, archive, port, created, public_id)"
+                     " VALUES (?, ?, ?, ?, ?)", (deploy_id, req.body, int(qp), req.now, public_id))
     for m in machines:
         req.conn.execute("INSERT INTO replica(deploy_id, machine_id) VALUES (?, ?)",
                          (deploy_id, m["id"]))
@@ -364,13 +365,14 @@ def deploys_create(req):
     req.conn.execute("INSERT INTO invoice(id, deploy_id, minutes, created, expires)"
                      " VALUES (?, ?, ?, ?, ?)",
                      (_new_id(), deploy_id, int(qm), req.now, req.now + INVOICE_TTL))
-    return 201, {"deploy_id": deploy_id}
+    return 201, {"deploy_id": deploy_id, "public_id": public_id}
 
 
 def deploys_status(req):
     deploy_id = req.params["id"]
     conn = req.conn
-    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+    row = conn.execute("SELECT public_id FROM deploy WHERE id = ?", (deploy_id,)).fetchone()
+    if row is None:
         raise HttpError(404, "not found")
     replicas = conn.execute(
         "SELECT r.machine_id, r.state, r.host_port, r.paid_until, r.error, m.base_url"
@@ -379,6 +381,7 @@ def deploys_status(req):
     inv = _last_invoice(conn, deploy_id)
     return 200, {
         "deploy_id": deploy_id,
+        "public_id": row["public_id"],
         "replicas": [{"machine_id": r["machine_id"], "state": r["state"],
                       "url": None if r["host_port"] is None
                       else "%s:%d" % (r["base_url"], r["host_port"]),
@@ -527,10 +530,12 @@ _proxy_turn = itertools.count()  # круговой выбор: общий сч�
 def app_proxy(req):
     """Единый адрес: обратный прокси к копии в running с успешной последней проверкой.
     К базе обращается только здесь; сеть — в возвращаемой функции, после закрытия соединения."""
-    deploy_id = req.params["id"]
+    public_id = req.params["id"]
     conn = req.conn
-    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+    row = conn.execute("SELECT id FROM deploy WHERE public_id = ?", (public_id,)).fetchone()
+    if row is None:  # номер деплоя здесь не годится: ответ тот же, что для любого неизвестного
         raise HttpError(404, "not found")
+    deploy_id = row["id"]
     rest = req.params.get("rest") or "/"
     if rest.startswith("//") or not _PROXY_TARGET.fullmatch(rest) \
             or not _PROXY_TARGET.fullmatch(req.raw_query):
@@ -584,7 +589,7 @@ def app_proxy(req):
                     break
                 if not 200 <= status <= 599:
                     break
-                code, out, payload = _proxy_reply(method, status, answer, payload, deploy_id,
+                code, out, payload = _proxy_reply(method, status, answer, payload, public_id,
                                                   host_header)
                 keep = True
                 return code, out, payload, lambda: server.proxy_leave(deploy_id)
@@ -601,9 +606,9 @@ _PROXY_SAFE = {"Content-Security-Policy": "sandbox allow-scripts allow-forms all
                "X-Content-Type-Options": "nosniff"}
 
 
-def _proxy_location(value, deploy_id, host_header):
+def _proxy_location(value, public_id, host_header):
     """Location копии -> адрес под /app/{id}; чужие абсолютные адреса не трогаем."""
-    base = "/app/" + deploy_id
+    base = "/app/" + public_id
     if value.startswith("/") and not value.startswith("//"):
         return base + value
     try:
@@ -617,7 +622,7 @@ def _proxy_location(value, deploy_id, host_header):
     return value
 
 
-def _proxy_reply(method, status, answer, payload, deploy_id, host_header):
+def _proxy_reply(method, status, answer, payload, public_id, host_header):
     keep = {"content-length"} if method == "HEAD" else set()  # у HEAD длину говорит копия
     out = []
     for k, v in answer:
@@ -626,7 +631,7 @@ def _proxy_reply(method, status, answer, payload, deploy_id, host_header):
                 or _HEADER_BAD.search(k) or _HEADER_BAD.search(v)):
             continue
         if low == "location":
-            v = _proxy_location(v, deploy_id, host_header)
+            v = _proxy_location(v, public_id, host_header)
         out.append((k, v))
     out.extend(_PROXY_SAFE.items())
     if method != "HEAD" and status not in (204, 304):

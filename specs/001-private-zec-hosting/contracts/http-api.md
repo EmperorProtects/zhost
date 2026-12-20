@@ -7,9 +7,9 @@ JSON в теле запроса и ответа, кроме загрузки и 
 
 - `GET /machines` → `[{id, price_zat_hour, cpus, mem_mb, gpu, online}]`
 - `POST /deploys?minutes=N&port=8080`, тело — архив tar.gz до 20 МБ →
-  `201 {deploy_id}`. `400`, если нет машин в сети, архив слишком большой или `minutes` < 1.
+  `201 {deploy_id, public_id}`. `400`, если нет машин в сети, архив слишком большой или `minutes` < 1.
 - `GET /deploys/{id}` →
-  `{deploy_id, replicas: [{machine_id, state, url, paid_until, error}],
+  `{deploy_id, public_id, replicas: [{machine_id, state, url, paid_until, error}],
     invoice: {id, minutes, expires, lines: [{machine_id, address, amount_zat, received_zat}]} | null}`.
   `invoice` равен `null`, пока ни одна машина не собрала приложение. `404` — неизвестный номер.
 - `POST /deploys/{id}/invoices` `{minutes}` → `201 {invoice}` — счёт на продление.
@@ -53,8 +53,11 @@ JSON в теле запроса и ответа, кроме загрузки и 
 Балансировщик: сервис сам обращается к копии (обратный прокси), посетитель не узнаёт адрес
 машины, машина не видит адрес посетителя.
 
-- `GET`, `HEAD`, `POST` на `/app/{deploy_id}` и `/app/{deploy_id}/{путь}?{запрос}`. `/app/{id}`
-  и `/app/{id}/` дают `/` на копии, `/app/{id}/a/b?x=1` — `/a/b?x=1`. Тело `POST` до 1 МБ
+- `GET`, `HEAD`, `POST` на `/app/{public_id}` и `/app/{public_id}/{путь}?{запрос}`.
+  `public_id` — отдельный случайный номер, который заказчик получает в ответах `POST /deploys`
+  и `GET /deploys/{id}`; деплой ищется только по нему, номер деплоя (`deploy_id`) даёт `404`, как
+  любой неизвестный, и `public_id` не открывает `/deploys/...`. `/app/{public_id}`
+  и `/app/{public_id}/` дают `/` на копии, `/app/{public_id}/a/b?x=1` — `/a/b?x=1`. Тело `POST` до 1 МБ
   (без `Content-Length` — `411`). Путь и запрос — только печатный ASCII; начало `//` или любой
   другой символ → `400 {"error": "bad path"}`. `..` не нормализуется.
 - Адрес назначения берётся только из базы (`base_url` машины и `host_port` копии), не из запроса.
@@ -90,8 +93,8 @@ JSON в теле запроса и ответа, кроме загрузки и 
   `Strict-Transport-Security`, `Content-Security-Policy`. Сервис добавляет
   `Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals` и
   `X-Content-Type-Options: nosniff`. `HEAD` — без тела (в том числе у ошибок).
-- `Location`: относительный путь `/x` (не `//`) превращается в `/app/{id}/x`; абсолютный адрес
-  самой копии (тот же `хост:порт`) — в `/app/{id}` + путь и запрос; чужие адреса не меняются.
+- `Location`: относительный путь `/x` (не `//`) превращается в `/app/{public_id}/x`; абсолютный адрес
+  самой копии (тот же `хост:порт`) — в `/app/{public_id}` + путь и запрос; чужие адреса не меняются.
 - Следствие общего источника: все приложения отдаются с одного origin, куки не передаются в
   обе стороны, а политика `sandbox` даёт странице непрозрачный origin, поэтому приложения с
   сессиями на куках и с `localStorage` через единый адрес не работают.

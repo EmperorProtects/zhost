@@ -293,6 +293,7 @@ def cmd_deploy(args):
     resp = _request("POST", "/deploys?" + query, archive, "application/gzip", UPLOAD_TIMEOUT)
     deploy_id = check_deploy_id(resp.get("deploy_id"))
     print("Номер деплоя: %s" % deploy_id)
+    print("Единый адрес: %s/app/%s" % (_service_url(), check_deploy_id(resp.get("public_id"))))
     if args.no_wait:
         return 0
     deadline = _monotonic() + WAIT_SECONDS
@@ -438,7 +439,7 @@ def cmd_status(args):
     if not isinstance(replicas, list):
         raise CliError("некорректный ответ сервиса: replicas")
     now = _now()
-    print("Единый адрес: %s/app/%s" % (_service_url(), args.deploy_id))
+    print("Единый адрес: %s/app/%s" % (_service_url(), check_deploy_id(info.get("public_id"))))
     if not replicas:
         print("Машин пока нет.")
     for r in replicas:

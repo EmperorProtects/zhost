@@ -138,10 +138,10 @@ Known leaks, stated plainly:
 - **Prepayment risk.** A machine can take payment for a period and not do the work.
   The customer's loss is limited to one period; the next invoice excludes a machine
   that never answered checks.
-- **The deploy id is the only credential, and it is in the public link.** The single
-  address is `/app/<deploy id>`, so every visitor of the app learns the id and with it
-  can read the status, the invoice (payment addresses, amounts, machine addresses) and
-  the report, and request invoices for that deploy. A separate public id is not built.
+- **The deploy id is the only credential.** Anyone who learns it can read the status,
+  the invoice (payment addresses, amounts, machine addresses) and the report, and
+  request invoices for that deploy. It is not in the public link: the single address
+  uses a separate random public id, which opens only the app and none of these.
 - **The viewing key travels in plain HTTP at registration.** Anyone on the network
   path between the agent and the service can copy it and watch that wallet. In the
   two-machine run the path was a private Tailscale network.
@@ -423,12 +423,14 @@ Other:
 
 ### Stage 4 features (added last, less tested)
 
-- **Single address with a load balancer.** `/app/<deploy_id>/<path>` on the service is
+- **Single address with a load balancer.** `/app/<public_id>/<path>` on the service is
   a reverse proxy (GET, HEAD, POST up to 1 MB): it sends each request to one of the
   copies that are running and passed their last availability check, in turn, and moves
   to the next copy if one does not connect. 503 if there is no such copy, 502 if all
-  fail. `status` prints this address.
-  - What it changes for privacy: a visitor is no longer sent to the machine's address, and
+  fail. `deploy` and `status` print this address. The public id is random and separate
+  from the deploy id: a visitor who has the link cannot read the status, invoice or
+  machine addresses of the deploy, and `/app/<deploy id>` answers 404.
+  - What it changes for privacy: a visitor no longer learns the machine's address, and
     the machine owner no longer sees the visitor's IP address (no `X-Forwarded-For` or
     similar header is added; `User-Agent` is passed on). The price: the app's traffic
     now passes through the service, in plain HTTP, so the service operator could read
@@ -437,7 +439,7 @@ Other:
     direction and adds `Content-Security-Policy: sandbox ...`: apps that need cookie
     sessions or browser storage do not work through the single address (the direct
     machine address from `status` still works for them). Links inside an app must be
-    relative, because the app is served under `/app/<deploy_id>/`.
+    relative, because the app is served under `/app/<public_id>/`.
   - Limits: response body up to 8 MB, buffered, no streaming and no WebSocket; 30 s for
     a whole request; 16 requests in flight in total and 4 per deploy.
   - The proxy connects only to `http://<host>` of a registered machine and the port its

@@ -1145,6 +1145,65 @@ class TestHandlers(ServiceTest):
     def set_replica(self, token, deploy_id, state, **extra):
         return self.call("POST", f"/agent/replicas/{deploy_id}", {"state": state, **extra}, token)
 
+    def test_public_id(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        status, a = self.call("POST", "/deploys?minutes=60", raw=GZ)
+        self.assertEqual(status, 201)
+        status, b = self.call("POST", "/deploys?minutes=60", raw=GZ)
+        did, pub = a["deploy_id"], a["public_id"]
+        self.assertRegex(pub, r"^[0-9a-f]{32}$")
+        self.assertNotEqual(pub, did)
+        self.assertNotEqual(pub, b["public_id"])  # у двух деплоев номера разные
+        self.assertEqual(self.call("GET", f"/deploys/{did}")[1]["public_id"], pub)
+        # управление по публичному номеру закрыто, как по любому неизвестному
+        unknown = "1" * 32
+        for method, tail, data in (("GET", "", None), ("GET", "/report", None),
+                                   ("POST", "/invoices", {"minutes": 5})):
+            got = self.call(method, f"/deploys/{pub}{tail}", data)
+            self.assertEqual(got, self.call(method, f"/deploys/{unknown}{tail}", data))
+            self.assertEqual(got[0], 404)
+        # адрес приложения ищет только по публичному номеру
+        self.server.proxy_fetch = FakeReplicas()
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("UPDATE machine SET base_url = 'http://10.0.0.1' WHERE id = ?", (mid,))
+            conn.execute("UPDATE replica SET state = 'running', host_port = 20001"
+                         " WHERE deploy_id = ?", (did,))
+            conn.execute("INSERT INTO checks(deploy_id, machine_id, ts, ok) VALUES (?, ?, 1, 1)",
+                         (did, mid))
+        conn.close()
+        miss = self.request("GET", f"/app/{unknown}")
+        by_deploy = self.request("GET", f"/app/{did}")
+        self.assertEqual((by_deploy[0], by_deploy[1], by_deploy[2]), (404, miss[1], miss[2]))
+        self.assertEqual(self.request("GET", f"/app/{pub}")[0], 200)
+        # ответы по публичному номеру не содержат номер деплоя
+        self.server.proxy_fetch = FakeReplicas()
+        self.server.proxy_fetch.default = (302, [("Location", "/x")], b"")
+        status, _, data, r = self.request("GET", f"/app/{pub}")
+        self.assertEqual(r.getheader("Location"), f"/app/{pub}/x")
+        self.server.proxy_fetch.default = service._ConnectError
+        status, _, data, r = self.request("GET", f"/app/{pub}")
+        self.assertEqual(status, 502)
+        self.assertNotIn(did, data.decode() + str(r.getheaders()))
+        # агенту публичный номер не отдаётся
+        self.set_replica(token, did, "ready")
+        jobs = self.call("GET", "/agent/jobs", token=token)
+        self.assertEqual(jobs[0], 200)
+        self.assertNotIn(pub, json.dumps(jobs[1]))
+        status, _, archive, r = self.request("GET", f"/agent/deploys/{did}/archive",
+                                             headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(status, 200)
+        self.assertNotIn(pub, str(r.getheaders()))
+
+    def test_public_id_for_job_row_is_generated(self):
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("INSERT INTO deploy(id, archive, created) VALUES (?, x'1f8b', 1)", ("5" * 32,))
+        pub = conn.execute("SELECT public_id FROM deploy").fetchone()[0]
+        conn.close()
+        self.assertRegex(pub, r"^[0-9a-f]{32}$")
+
     def test_register_and_list(self):
         mid, token = self.register()
         self.assertEqual(self.wallet.created, [(mid, "uview-secret")])
@@ -1313,6 +1372,7 @@ class TestApp(ServiceTest):
     def setUp(self):
         super().setUp()
         self.did = "ab" * 16
+        self.pub = "cd" * 16  # публичный номер: адрес приложения, не равен номеру деплоя
         now = int(time.time())
         conn = db.connect(self.db_path)
         with conn:
@@ -1321,8 +1381,8 @@ class TestApp(ServiceTest):
                     "INSERT INTO machine(id, token_hash, price_zat_hour, base_url, cpus, mem_mb,"
                     " wallet_account) VALUES (?, ?, 100, ?, 2, 1024, 1)",
                     (m, service.token_hash(m), url))
-            conn.execute("INSERT INTO deploy(id, archive, created) VALUES (?, x'1f8b', ?)",
-                         (self.did, now))
+            conn.execute("INSERT INTO deploy(id, archive, created, public_id)"
+                         " VALUES (?, x'1f8b', ?, ?)", (self.did, now, self.pub))
         conn.close()
         self.now = now
         self.fake = FakeReplicas()
@@ -1343,7 +1403,7 @@ class TestApp(ServiceTest):
         self.replica("m2", port=20002, checks=[1])
 
     def get(self, path="", method="GET", **kw):
-        return self.request(method, f"/app/{self.did}{path}", **kw)
+        return self.request(method, f"/app/{self.pub}{path}", **kw)
 
     def test_path_and_query_mapping(self):
         self.replica("m1", checks=[1])
@@ -1357,11 +1417,11 @@ class TestApp(ServiceTest):
         self.assertEqual(self.get("//evil.example/x")[0], 400)
         for tail in (b"/\xd0\xb6", b"/x?a=\xd0\xb6"):  # не ASCII: клиент http.client такое не шлёт
             with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
-                sock.sendall(b"GET /app/" + self.did.encode() + tail
+                sock.sendall(b"GET /app/" + self.pub.encode() + tail
                              + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
                 self.assertIn(b" 400 ", sock.recv(100), tail)
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
-        c.putrequest("GET", f"/app/{self.did}x", skip_host=True)
+        c.putrequest("GET", f"/app/{self.pub}x", skip_host=True)
         c.endheaders()
         self.assertEqual(c.getresponse().status, 404)
         c.close()
@@ -1753,7 +1813,7 @@ class TestApp(ServiceTest):
 
     def test_location_rewrite(self):
         self.replica("m1", port=20001, checks=[1])
-        base = "/app/" + self.did
+        base = "/app/" + self.pub
         for given, want in (("/x?a=1", base + "/x?a=1"), ("/", base + "/"),
                             ("//evil.example/x", "//evil.example/x"),
                             ("http://10.0.0.1:20001/p/q?z=1#f", base + "/p/q?z=1#f"),

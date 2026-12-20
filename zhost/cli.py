@@ -17,6 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+from zhost import zip321
 from zhost.wallet import MAX_ZAT, PaymentPending, Wallet, WalletError
 
 ZAT = 10 ** 8
@@ -36,6 +37,7 @@ SKIP_FILES = (".env", ".env.*", "*.key", "*.pem", "*.ufvk", "keys.toml", "identi
 _ID = re.compile(r"[0-9a-f]{32}\Z")
 _CTRL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _ADDR = re.compile(r"[uz][A-Za-z0-9]+\Z")
+_ZNS = re.compile(r"[a-z0-9]{1,63}\.zcash\Z")
 
 _sleep = time.sleep
 _now = time.time
@@ -203,24 +205,57 @@ def parse_invoice(inv):
         address = line.get("address")
         if not isinstance(address, str) or not _ADDR.match(address):
             raise CliError("в счёте адрес не shielded (должен начинаться с u или z)")
+        zns_name = line.get("zns_name")
         out.append({
             "machine_id": _text(line.get("machine_id"), "machine_id"),
             "address": address,
             "amount_zat": _int(line.get("amount_zat"), 1, MAX_ZAT, "amount_zat"),
             "received_zat": _int(line.get("received_zat", 0), 0, MAX_ZAT, "received_zat"),
+            # необязательное поле: ZNS-имя машины, подтверждённое сервисом
+            "zns_name": zns_name if isinstance(zns_name, str) and _ZNS.match(zns_name) else None,
         })
     return {"expires": parse_time(inv.get("expires")), "lines": out}
 
 
-def print_invoice(inv):
+def zingo_uri(inv, deploy_id):
+    """Ссылка ZIP-321 на остаток счёта: те же адреса и суммы, что заплатил бы pay, memo =
+    номер деплоя, label = ZNS-имя машины. Собирается здесь, из уже проверенных строк, а не
+    берётся из ответа сервиса. None, если платить нечего, счёт истёк или строк слишком много."""
+    if inv["expires"] is None or inv["expires"] <= _now():
+        return None
+    due = [(l["address"], l["amount_zat"] - l["received_zat"], deploy_id, l.get("zns_name"))
+           for l in inv["lines"] if l["amount_zat"] - l["received_zat"] > 0]
+    if not due or len(inv["lines"]) > MAX_LINES:
+        return None
+    try:
+        return zip321.build(due)
+    except ValueError:
+        return None
+
+
+def print_zingo(inv, deploy_id):
+    uri = zingo_uri(inv, deploy_id)
+    if uri:
+        print("Оплатить в Zingo: %s" % uri)
+    return uri
+
+
+def _machine_label(line):
+    name = line.get("zns_name")
+    return "%s (%s)" % (line["machine_id"], name) if name else line["machine_id"]
+
+
+def print_invoice(inv, deploy_id=None):
     print("Счёт (машина, адрес, сумма):")
     total = 0
     for line in inv["lines"]:
-        print("  %s  %s  %s" % (line["machine_id"], line["address"], fmt_amount(line["amount_zat"])))
+        print("  %s  %s  %s" % (_machine_label(line), line["address"], fmt_amount(line["amount_zat"])))
         total += line["amount_zat"]
     print("Итого: %s" % fmt_amount(total))
     if inv["expires"] is not None:
         print("Счёт действует до %s" % fmt_local(inv["expires"]))
+    if deploy_id is not None:
+        print_zingo(inv, deploy_id)
 
 
 # --- архив ----------------------------------------------------------------
@@ -300,7 +335,7 @@ def cmd_deploy(args):
     while True:
         info = _get_deploy(deploy_id)
         if info.get("invoice") is not None:
-            print_invoice(parse_invoice(info["invoice"]))
+            print_invoice(parse_invoice(info["invoice"]), deploy_id)
             return 0
         replicas = info.get("replicas")
         if isinstance(replicas, list) and replicas and all(
@@ -348,6 +383,9 @@ def cmd_pay(args):
                            fmt_amount(total), fmt_amount(args.max_zat), total))
     url = os.environ.get("ZHOST_WALLET", "").strip()
     if not url:
+        if print_zingo(inv, deploy_id):
+            raise CliError("задайте адрес кошелька в ZHOST_WALLET (http://логин:пароль@host:port)"
+                           " или оплатите по ссылке выше в Zingo")
         raise CliError("задайте адрес кошелька в ZHOST_WALLET (http://логин:пароль@host:port)")
     name = os.environ.get("ZHOST_WALLET_NAME", "").strip() or "customer"
     try:
@@ -361,7 +399,7 @@ def cmd_pay(args):
         for line in inv["lines"]:
             owed = line["amount_zat"] - line["received_zat"]
             if owed > 0:
-                print("  %s  %s  %s" % (line["machine_id"], line["address"], fmt_amount(owed)))
+                print("  %s  %s  %s" % (_machine_label(line), line["address"], fmt_amount(owed)))
         print("К оплате: %s, получателей: %d" % (fmt_amount(total), len(recipients)))
         opid = wallet.send(name, sender, recipients)
     except PaymentPending as e:
@@ -411,7 +449,7 @@ def cmd_job(args):
     cost = _int(info.get("cost_zat"), 1, MAX_ZAT, "cost_zat")
     print("Мощность: %d, время: %d с, цена: %d затоши в час" % (power, secs, price))
     print("Стоимость: %d x %d x %d / 3600 = %s" % (power, secs, price, fmt_amount(cost)))
-    print_invoice(parse_invoice(info["invoice"]))
+    print_invoice(parse_invoice(info["invoice"]), job_id)
     print("Оплатить: pay %s; результат: result %s" % (job_id, job_id))
     return 0
 
@@ -463,14 +501,15 @@ def cmd_status(args):
         inv = parse_invoice(info["invoice"])
         print("Счёт (получено / к оплате):")
         for line in inv["lines"]:
-            print("  %s  %d / %d затоши" % (line["machine_id"], line["received_zat"], line["amount_zat"]))
+            print("  %s  %d / %d затоши" % (_machine_label(line), line["received_zat"], line["amount_zat"]))
+        print_zingo(inv, args.deploy_id)
     return 0
 
 
 def cmd_extend(args):
     resp = _request("POST", "/deploys/%s/invoices" % args.deploy_id,
                     json.dumps({"minutes": args.minutes}).encode(), "application/json")
-    print_invoice(parse_invoice(resp.get("invoice")))
+    print_invoice(parse_invoice(resp.get("invoice")), args.deploy_id)
     return 0
 
 

@@ -98,6 +98,8 @@ customer (cli)            service                  agent (owner's machine)
   owner's key. It can see incoming payments and produce new addresses, but it cannot
   spend. The service wallet has no spending keys of any machine or customer.
 - **A new address per invoice line**, so two invoices cannot be linked by address.
+  Exception: a machine whose owner bound a ZNS name gets that name's address in every
+  invoice (see [ZNS names and payment links](#zns-names-and-payment-links-for-zingo)).
 - **Encrypted memo** carries the deploy id (32 hex characters) and nothing else. It is
   how a payment is tied to a deployment.
 - **No custom cryptography.** All Zcash work goes through a ready-made wallet. This
@@ -117,6 +119,34 @@ customer (cli)            service                  agent (owner's machine)
 - Amounts are kept as integer zatoshi in the code; ZEC decimals from the wallet are
   converted without floating point.
 
+### ZNS names and payment links for Zingo
+
+Two additions let a customer pay from an ordinary wallet and see who the recipients are.
+
+- **Payment link.** Every invoice has `zip321_uri`, a [ZIP-321](https://zips.z.cash/zip-0321)
+  link with one payment per unpaid line: address, amount, memo = deploy id (base64url) and,
+  for machines with a verified name, `label` = the name. The client prints it as
+  `Оплатить в Zingo: zcash:?address=...` after `deploy`, `extend`, `job` and `status`, and
+  `pay` prints it when no wallet is configured. A wallet that supports multi-payment links
+  (Zingo PC does) sends all lines in one transaction.
+- **ZNS name of a machine.** The owner can register with `--zns-name kzgpu.zcash`. The
+  service resolves the name once through the Zcash Names resolver (testnet by default,
+  `--zns-url` / `ZHOST_ZNS_URL` to change), stores the unified address, and checks in the
+  background that this address belongs to the machine's viewing key (`z_validateaddress`,
+  field `ismine`, in the machine's watch-only wallet). Only after that check does the
+  machine's invoice line use the name's address instead of a fresh one. A wallet can then
+  check the recipient: reverse lookup of the address gives the name, and the `label` in the
+  link must match it.
+- **Why the ownership check.** Payments are credited only when the machine's viewing key sees
+  them. If an owner registered someone else's name, customers would pay an address the
+  service cannot see, and the app would never start. A name whose address does not belong
+  to the key ends up `rejected`, and the machine keeps getting fresh addresses.
+- **Crediting.** `zecd` reports a received shielded output with a single-receiver address,
+  not the full address the customer typed, so for a machine with a verified name the
+  service credits the output by memo (deploy id) to the newest line with the name's address.
+  The output is visible only to that machine's key, so the money is that machine's.
+- An existing database is upgraded on first start; machines and payments are kept.
+
 ### Who sees what
 
 | Party | Sees | Does not see |
@@ -124,7 +154,8 @@ customer (cli)            service                  agent (owner's machine)
 | Blockchain observer | That a shielded transaction exists | Sender, recipients, amounts, memo |
 | Service operator | Amounts and memos of payments coming into machine wallets (through the viewing keys; a viewing key shows everything about that wallet, which is why it must be a dedicated one); the uploaded app archive; machine addresses and prices; the deploy id | The customer's identity (there is no account); the customer's wallet or balance. IP addresses are **not written** to logs or the database, but see the note below |
 | Machine owner | Their own incoming payment and its memo; the app archive (full source); the app's traffic; IP addresses of visitors only if they use the machine's direct address (through the single address the machine sees the service, not the visitor) | The customer's identity; payments to other machines |
-| Customer | Addresses (URLs) of the machines running the app; the per-line payment addresses; machine prices | Owners' identities; owners' wallets beyond the invoice address |
+| Customer | Addresses (URLs) of the machines running the app; the per-line payment addresses; machine prices; the ZNS name of a machine whose owner bound one | Owners' identities (unless the ZNS name reveals them); owners' wallets beyond the invoice address |
+| ZNS resolver (`light.zcash.me` by default) | The name asked for and the service's IP, once per machine registration with a name. A wallet that checks recipients (reverse lookup) shows the resolver which addresses the customer is about to pay | Deploys, amounts, memos |
 
 Known leaks, stated plainly:
 
@@ -150,6 +181,11 @@ Known leaks, stated plainly:
 - **The number of recipients leaks in part:** the size of a shielded transaction grows
   with the number of outputs, so a payment to five machines looks different from a
   payment to one.
+- **A ZNS name trades unlinkability for a checkable recipient.** A machine with a verified
+  name receives every payment on the same public address, so invoices and payments to that
+  machine can be linked by address by anyone who sees them (customers comparing invoices,
+  anyone the link is shared with). On chain the payments stay shielded. Machines without a
+  name keep a fresh address per line. Opting in is the owner's choice.
 
 What is stored: the database has no viewing keys and no agent tokens (only a SHA-256
 hash of each token), no accounts, no IP addresses. The agent keeps its token in its
@@ -306,6 +342,9 @@ agent can reach, so it does not work on Windows (`zecd` has no Windows build).
 
 `--base-url` is the address (scheme and host, no port) where apps on this machine are
 reachable by the service and by visitors; the agent picks a free port for each app.
+`--zns-name kzgpu.zcash` (optional) binds the owner's Zcash Names name; the name must point
+to an address of the same wallet whose viewing key is registered. `GET /machines` shows
+`zns_status` (`pending`, then `verified` or `rejected`).
 Other `register` flags: `--cpus`, `--mem-mb`, `--gpu`, `--gpu-power N`, `--state`
 (default `var/agent.json`, also accepted by `run`).
 
@@ -490,6 +529,25 @@ Other:
   - The owner runs the job before being paid; a customer who never pays gets no output
     but the owner's compute time is lost. A job that exits non-zero is not billed.
     There is no service-side timeout for a job whose machine went offline.
+
+### ZNS names and payment links (added last, partly run live)
+
+- Covered by unit tests with stand-ins for the resolver and the wallet. Run live on
+  testnet after the merge: a registration with an unknown name is refused by the real
+  testnet resolver (`zns name not found`); `z_validateaddress` in a fleet watch-only
+  wallet answers `ismine: true` for the machine's own address and `false` for another
+  machine's; the client prints the ZIP-321 link for a two-machine invoice, and that
+  invoice was then paid from the command-line wallet and credited on both machines.
+- **Not run live:** a machine with a real registered ZNS name (no name was registered),
+  so a payment to a name's address and the `label` in the link are covered by unit tests
+  only; opening the link in Zingo PC and the Zingo patch in `zingo/` were not run on
+  this side.
+- A machine in the self-wallet mode cannot bind a name: the ownership check needs the
+  machine's viewing key, which the service does not have in that mode.
+- No QR code is printed; `qrencode -t ANSIUTF8 '<link>'` can draw one.
+- A name is resolved once, at registration. If the owner later points the name to another
+  address, the service keeps paying the old one (still the owner's), and a wallet's check
+  will show a mismatch.
 
 ### Not a network without a centre
 

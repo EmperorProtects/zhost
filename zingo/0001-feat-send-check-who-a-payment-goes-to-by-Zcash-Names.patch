@@ -1,0 +1,1090 @@
+From 70048debd5dcb57d6c8e1d2e0f6f00b489b254e7 Mon Sep 17 00:00:00 2001
+From: Sekarfo <trudkhanov@inbox.ru>
+Date: Sun, 20 Dec 2026 16:31:59 +0500
+Subject: [PATCH] feat(send): check who a payment goes to by Zcash Names before
+ sending
+
+A pasted address or a ZIP-321 request is now checked against Zcash Names:
+the names the indexer lists for the address (reverse lookup) are each
+resolved forward and kept only when they give back the same address.
+
+- verified: a ZNS badge with the name, plus the Zcash.me profile
+  ("address verified", display name) when it lists this same address;
+- label-mismatch: a request whose label claims a name the address does
+  not carry is flagged in red and the row cannot be sent until the user
+  ticks "pay it anyway";
+- unknown / could not check: a quiet grey line.
+
+A batch shows a summary line (n verified, n unknown, n mismatched), and
+History names sent transfers to non-contacts by their verified name.
+
+Main process: new IPC channels "zns:reverse" (JSON-RPC reverse_lookup to
+the same resolvers the SDK uses; zcashname-sdk 0.12 has no reverseLookup)
+and "zcashme:lookup" (GET zcash.me/api/lookup/{name}), both validated,
+time-limited and never throwing; both whitelisted in preload.js.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Fj4XwFnc9oYKdQhXYvyhNX
+---
+ public/electron.js                            | 120 +++++++++++
+ public/preload.js                             |   3 +
+ src/components/history/History.test.tsx       |  30 +++
+ src/components/history/History.tsx            |  43 +++-
+ src/components/send/Send.tsx                  |   2 +
+ .../send/components/RecipientCheck.test.tsx   | 133 ++++++++++++
+ .../send/components/RecipientCheck.tsx        | 190 ++++++++++++++++++
+ src/components/send/components/ToAddrBox.tsx  |  35 +++-
+ src/utils/recipientCheck.test.ts              | 189 +++++++++++++++++
+ src/utils/recipientCheck.ts                   | 152 ++++++++++++++
+ 10 files changed, 892 insertions(+), 5 deletions(-)
+ create mode 100644 src/components/send/components/RecipientCheck.test.tsx
+ create mode 100644 src/components/send/components/RecipientCheck.tsx
+ create mode 100644 src/utils/recipientCheck.test.ts
+ create mode 100644 src/utils/recipientCheck.ts
+
+diff --git a/public/electron.js b/public/electron.js
+index d931c8d..b959bd2 100644
+--- a/public/electron.js
++++ b/public/electron.js
+@@ -960,6 +960,126 @@ ipcMain.handle("zns:resolve", async (_e, name, chain) => {
+   }
+ });
+ 
++// Reverse lookup (address → names) and the Zcash.me profile of a name, for
++// checking who a payment goes to before it is sent (recipientCheck.ts). Same
++// reasons as "zns:resolve" for living here. Every failure comes back as
++// `ok: false`, never a thrown error: the Send screen treats it as "could not
++// check", not as a broken form.
++//
++// zcashname-sdk 0.12 has no reverseLookup, so the JSON-RPC call the newer SDK
++// makes (`reverse_lookup`) is made here directly, to the same endpoints. When
++// the SDK in use has the method, it is used instead.
++const ZNS_RPC_URLS = {
++  main: ["https://main.zcashnames.com", "https://light.zcash.me/zns-mainnet"],
++  test: ["https://light.zcash.me/zns-testnet"],
++};
++const ZNS_NAME_RE = /^[a-z0-9]{1,62}$/;
++// A unified address of the chain asked about: bech32m, lower case.
++const ZNS_UA_RE = { main: /^u1[02-9ac-hj-np-z]{20,1000}$/, test: /^utest1[02-9ac-hj-np-z]{20,1000}$/ };
++const ZNS_MAX_NAMES = 20;
++const ZNS_RPC_MAX_BYTES = 256 * 1024;
++
++/** One JSON-RPC 2.0 call to the ZNS resolvers of `chain`, in order; the first answer wins. */
++async function znsRpc(chain, method, params) {
++  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
++  let lastError = new Error("no resolver");
++  for (const url of ZNS_RPC_URLS[chain] ?? []) {
++    const controller = new AbortController();
++    const timer = setTimeout(() => controller.abort(), ZNS_RESOLVE_TIMEOUT_MS);
++    try {
++      const res = await net.fetch(url, {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body,
++        signal: controller.signal,
++      });
++      // A server error may be this node's alone; any other answer is final.
++      if (res.status >= 500) {
++        lastError = new Error(`HTTP ${res.status}`);
++        continue;
++      }
++      if (!res.ok) throw new Error(`HTTP ${res.status}`);
++      const text = await res.text();
++      if (text.length > ZNS_RPC_MAX_BYTES) throw new Error("answer too large");
++      const json = JSON.parse(text);
++      if (json?.error) throw new Error("resolver error");
++      return json?.result;
++    } catch (error) {
++      if (!controller.signal.aborted && !(error instanceof TypeError)) throw error;
++      lastError = error;
++    } finally {
++      clearTimeout(timer);
++    }
++  }
++  throw lastError;
++}
++
++ipcMain.handle("zns:reverse", async (_e, address, chain) => {
++  if (chain !== "main" && chain !== "test") return { ok: false, reason: "unsupported-chain" };
++  if (typeof address !== "string" || !ZNS_UA_RE[chain].test(address)) {
++    return { ok: false, reason: "invalid-address" };
++  }
++  let timer;
++  try {
++    const client = getZnsClient(chain);
++    const lookup =
++      client && typeof client.reverseLookup === "function"
++        ? client.reverseLookup(address)
++        : znsRpc(chain, "reverse_lookup", { address });
++    const page = await Promise.race([
++      lookup,
++      new Promise((_resolve, reject) => {
++        timer = setTimeout(() => reject(new Error("ZNS reverse lookup timed out")), 2 * ZNS_RESOLVE_TIMEOUT_MS);
++      }),
++    ]);
++    if (!page || !Array.isArray(page.items)) return { ok: false, reason: "network" };
++    // Only names the resolver says point at this very address; the renderer
++    // still checks each one the other way before believing it.
++    const names = [
++      ...new Set(
++        page.items
++          .filter((r) => r && r.address === address && typeof r.name === "string" && ZNS_NAME_RE.test(r.name))
++          .map((r) => r.name),
++      ),
++    ].slice(0, ZNS_MAX_NAMES);
++    return { ok: true, names };
++  } catch {
++    return { ok: false, reason: "network" };
++  } finally {
++    clearTimeout(timer);
++  }
++});
++
++// Zcash.me profile, the way Cake Wallet reads it: GET /api/lookup/{name}.
++const ZCASHME_LOOKUP_TIMEOUT_MS = 5000;
++const ZCASHME_MAX_BYTES = 64 * 1024;
++ipcMain.handle("zcashme:lookup", async (_e, name) => {
++  if (typeof name !== "string" || !ZNS_NAME_RE.test(name)) return { ok: false, reason: "invalid-name" };
++  const controller = new AbortController();
++  const timer = setTimeout(() => controller.abort(), ZCASHME_LOOKUP_TIMEOUT_MS);
++  try {
++    const res = await net.fetch(`https://zcash.me/api/lookup/${name}`, {
++      headers: { Accept: "application/json" },
++      signal: controller.signal,
++    });
++    if (res.status === 404) return { ok: false, reason: "not-found" };
++    if (!res.ok) return { ok: false, reason: "network" };
++    const text = await res.text();
++    if (text.length > ZCASHME_MAX_BYTES) return { ok: false, reason: "network" };
++    const profile = JSON.parse(text);
++    if (!profile || typeof profile.address !== "string") return { ok: false, reason: "not-found" };
++    const displayName =
++      typeof profile.display_name === "string" && profile.display_name.trim()
++        ? profile.display_name.trim().slice(0, 64)
++        : undefined;
++    return { ok: true, address: profile.address, displayName, addressVerified: profile.address_verified === true };
++  } catch {
++    return { ok: false, reason: "network" };
++  } finally {
++    clearTimeout(timer);
++  }
++});
++
+ ipcMain.handle("loadSettings", async () => {
+   const all = settings.getSync("all");
+   const requireDeviceAuth = await getRequireAuth();
+diff --git a/public/preload.js b/public/preload.js
+index 3686b23..cea15a5 100644
+--- a/public/preload.js
++++ b/public/preload.js
+@@ -164,6 +164,9 @@ const ALLOWED_INVOKE = new Set([
+   "import:scan",
+   "import:apply",
+   "zns:resolve",
++  // Who a payment goes to: address → names, and a name's Zcash.me profile.
++  "zns:reverse",
++  "zcashme:lookup",
+   "servers:fetchList",
+   "fiat:fetch",
+   "save-png",
+diff --git a/src/components/history/History.test.tsx b/src/components/history/History.test.tsx
+index d36292e..28d5da9 100644
+--- a/src/components/history/History.test.tsx
++++ b/src/components/history/History.test.tsx
+@@ -108,6 +108,36 @@ describe("History", () => {
+     expect(screen.getByText("Dave")).toBeInTheDocument();
+   });
+ 
++  // A recipient that is not a contact is named by Zcash Names, when the name
++  // the indexer lists for the address resolves back to it.
++  it("names a sent transfer by its verified ZNS name", async () => {
++    // eslint-disable-next-line @typescript-eslint/no-require-imports
++    const { ipcRenderer } = require("../../electronBridge");
++    // eslint-disable-next-line @typescript-eslint/no-require-imports
++    require("../../utils/recipientCheck")._clearRecipientCheckCacheForTests();
++    // eslint-disable-next-line @typescript-eslint/no-require-imports
++    require("../../utils/zns")._clearZnsCacheForTests();
++    (ipcRenderer.invoke as jest.Mock).mockImplementation(async (channel: string, arg: string) => {
++      if (channel === "zns:reverse") return { ok: true, names: arg === "u1kzgpu" ? ["kzgpu"] : ["liar"] };
++      if (channel === "zns:resolve") return { ok: true, address: arg === "kzgpu" ? "u1kzgpu" : "u1elsewhere" };
++      return { ok: false, reason: "not-found" };
++    });
++    render(<History />, {
++      contextOverrides: {
++        valueTransfers: [
++          makeVt({ txid: "tx1", address: "u1kzgpu" }),
++          makeVt({ txid: "tx2", address: "u1other" }),
++          makeVt({ txid: "tx3", address: "u1dave" }),
++        ],
++        addressBook: [labelled("Dave", "u1dave")],
++      },
++    });
++    expect(await screen.findByText("kzgpu.zcash")).toBeInTheDocument();
++    expect(screen.getByText("Dave")).toBeInTheDocument();
++    expect(screen.queryByText("liar.zcash")).not.toBeInTheDocument();
++    (ipcRenderer.invoke as jest.Mock).mockReset();
++  });
++
+   // zingolib reports a send to several as one transfer per recipient.
+   it("reads a send to several recipients as one send", () => {
+     render(<History />, {
+diff --git a/src/components/history/History.tsx b/src/components/history/History.tsx
+index 4021535..77dd28c 100644
+--- a/src/components/history/History.tsx
++++ b/src/components/history/History.tsx
+@@ -1,4 +1,4 @@
+-import React, { useCallback, useContext, useMemo, useState } from "react";
++import React, { useCallback, useContext, useEffect, useMemo, useState } from "react";
+ import { useNavigate } from "react-router-dom";
+ import { HistoryIcon, SearchXIcon } from "lucide-react";
+ import styles from "./History.module.css";
+@@ -13,6 +13,7 @@ import { formatMonth } from "../../utils/dates";
+ import { swapRecordSearchText, valueTransferSearchText } from "./historySearchText";
+ import { ContextApp } from "../../context/ContextAppState";
+ import { addressNames } from "../addressBook/AddressbookImpl";
++import { nameOfAddress } from "../../utils/recipientCheck";
+ import { useSwapRecords, useValueTransfersWithSwaps } from "../../context/ContextSwapService";
+ import { swapGroupOf, swapTxidIndex } from "../../swap";
+ import SwapDetailModal from "../swap/SwapDetailModal";
+@@ -30,6 +31,9 @@ import Button from "../ui/Button";
+ import AlertBanner from "../ui/AlertBanner";
+ import { EmptyState } from "../ui/EmptyState";
+ 
++/** At most this many recipients are looked up in Zcash Names per list. */
++const ZNS_HISTORY_LOOKUPS = 30;
++
+ /** How many rows a page of history holds; Load more adds another. */
+ const PAGE = 100;
+ 
+@@ -86,7 +90,42 @@ const History: React.FC<HistoryProps> = ({ resumeSwapDeposit }) => {
+   const swapRecords = useSwapRecords();
+   const freshTxids = useFreshTxids("history");
+   const mergedValueTransfers = useValueTransfersWithSwaps(valueTransfers);
+-  const contactOf = useMemo(() => addressNames(addressBook), [addressBook]);
++  const contacts = useMemo(() => addressNames(addressBook), [addressBook]);
++  // Who an outgoing payment went to, by Zcash Names (reverse lookup checked the
++  // forward way), for addresses that are not contacts. A contact's own name
++  // wins; the address stays one click away in the detail.
++  const [znsNames, setZnsNames] = useState<ReadonlyMap<string, string>>(new Map());
++  const sentAddresses: string = useMemo(
++    () =>
++      [
++        ...new Set(
++          mergedValueTransfers
++            .filter((vt: ValueTransferClass) => vt.type === ValueTransferKindEnum.sent && !!vt.address)
++            .map((vt: ValueTransferClass) => vt.address as string)
++            .filter((a: string) => !contacts.has(a)),
++        ),
++      ]
++        .slice(0, ZNS_HISTORY_LOOKUPS)
++        .join(","),
++    [mergedValueTransfers, contacts],
++  );
++  useEffect(() => {
++    if (!sentAddresses) return;
++    let cancelled = false;
++    const addresses = sentAddresses.split(",");
++    Promise.all(addresses.map((a) => nameOfAddress(a, info.chainName).catch(() => null))).then((names) => {
++      if (cancelled) return;
++      const found = new Map<string, string>();
++      names.forEach((name, i) => {
++        if (name) found.set(addresses[i], name);
++      });
++      setZnsNames(found);
++    });
++    return () => {
++      cancelled = true;
++    };
++  }, [sentAddresses, info.chainName]);
++  const contactOf = useMemo(() => new Map([...znsNames, ...contacts]), [znsNames, contacts]);
+ 
+   const hasSwaps = swapRecords.length > 0;
+   const grouping = hasSwaps && groupBySwap;
+diff --git a/src/components/send/Send.tsx b/src/components/send/Send.tsx
+index 4e5b6f4..f6999bc 100644
+--- a/src/components/send/Send.tsx
++++ b/src/components/send/Send.tsx
+@@ -16,6 +16,7 @@ import { describeSendRoute } from "../../rpc/components/mixnetPresenter";
+ import { parseZcashURITargets, ZcashURITarget } from "../../utils/uris";
+ import SendManyJsonType from "./components/SendManyJSONType";
+ import ToAddrBox from "./components/ToAddrBox";
++import { RecipientSummary } from "./components/RecipientCheck";
+ import SendConfirmModal from "./components/SendConfirmModal";
+ import { rowCarriesSomething, toZats, useSendFlow, ZATS_PER_ZEC } from "./useSendFlow";
+ import RecipientStatusType from "./components/RecipientStatusType";
+@@ -410,6 +411,7 @@ const Send: React.FC<SendProps> = ({ sendTransaction, setSendPageState, addAddre
+ 
+       <div className={styles.layout}>
+         <div className={styles.recipients}>
++          <RecipientSummary rows={rows} chain={serverChainName} />
+           {rows.map((toaddr: ToAddrClass, index: number) => (
+             <ToAddrBox
+               key={toaddr.id}
+diff --git a/src/components/send/components/RecipientCheck.test.tsx b/src/components/send/components/RecipientCheck.test.tsx
+new file mode 100644
+index 0000000..b51da7f
+--- /dev/null
++++ b/src/components/send/components/RecipientCheck.test.tsx
+@@ -0,0 +1,133 @@
++import React from "react";
++import { fireEvent, screen, waitFor } from "@testing-library/react";
++import { render } from "../../../test-utils";
++import ToAddrBox from "./ToAddrBox";
++import { RecipientCheckLine, tallyRecipients } from "./RecipientCheck";
++import { ToAddrClass, ServerChainNameEnum } from "../../appstate";
++import { _clearRecipientCheckCacheForTests } from "../../../utils/recipientCheck";
++import { _clearZnsCacheForTests } from "../../../utils/zns";
++
++jest.mock("../../../electronBridge");
++// eslint-disable-next-line @typescript-eslint/no-require-imports
++const { native, ipcRenderer } = require("../../../electronBridge");
++
++const ADDR = "utest1kzgpuaddress0000000000000000";
++
++describe("RecipientCheckLine", () => {
++  it("shows the verified name and the Zcash.me profile", () => {
++    render(
++      <RecipientCheckLine
++        status={{ kind: "verified", name: "kzgpu.zcash", profile: { displayName: "KZ GPU", addressVerified: true } }}
++        accepted={false}
++        onAccept={jest.fn()}
++      />,
++    );
++    expect(screen.getByText("kzgpu.zcash")).toBeInTheDocument();
++    expect(screen.getByText(/Zcash\.me: address verified · KZ GPU/)).toBeInTheDocument();
++  });
++
++  it("warns about a substitution and asks before paying anyway", () => {
++    const onAccept = jest.fn();
++    render(
++      <RecipientCheckLine
++        status={{ kind: "label-mismatch", claimed: "kzgpu.zcash", actualNames: ["mallory.zcash"] }}
++        accepted={false}
++        onAccept={onAccept}
++      />,
++    );
++    expect(screen.getByRole("alert")).toHaveTextContent(
++      "The request says kzgpu.zcash, but this address belongs to mallory.zcash.",
++    );
++    fireEvent.click(screen.getByRole("checkbox", { name: /pay this address anyway/i }));
++    expect(onAccept).toHaveBeenCalledWith(true);
++  });
++
++  it("names no one when no name points at the address", () => {
++    render(
++      <RecipientCheckLine
++        status={{ kind: "label-mismatch", claimed: "kzgpu.zcash", actualNames: [] }}
++        accepted={false}
++        onAccept={jest.fn()}
++      />,
++    );
++    expect(screen.getByRole("alert")).toHaveTextContent("belongs to no one in Zcash Names");
++  });
++
++  it("says when the recipient is unknown, or could not be checked", () => {
++    const { rerender } = render(
++      <RecipientCheckLine status={{ kind: "unknown" }} accepted={false} onAccept={jest.fn()} />,
++    );
++    expect(screen.getByText(/not found in Zcash Names/)).toBeInTheDocument();
++    rerender(<RecipientCheckLine status={{ kind: "error" }} accepted={false} onAccept={jest.fn()} />);
++    expect(screen.getByText(/Could not check/)).toBeInTheDocument();
++  });
++});
++
++describe("tallyRecipients", () => {
++  it("counts each kind", () => {
++    expect(
++      tallyRecipients([
++        { kind: "verified", name: "a.zcash" },
++        { kind: "unknown" },
++        { kind: "label-mismatch", claimed: "x.zcash", actualNames: [] },
++        undefined,
++      ]),
++    ).toEqual({ total: 4, verified: 1, unknown: 1, mismatch: 1, error: 0 });
++  });
++});
++
++describe("ToAddrBox with a recipient check", () => {
++  beforeEach(() => {
++    _clearRecipientCheckCacheForTests();
++    _clearZnsCacheForTests();
++    (native.parse_address as jest.Mock).mockResolvedValue(
++      JSON.stringify({
++        status: "success",
++        address_kind: "unified",
++        chain_name: "test",
++        receivers_available: ["orchard"],
++      }),
++    );
++  });
++
++  const answer = (names: string[], resolved: string) =>
++    (ipcRenderer.invoke as jest.Mock).mockImplementation(async (channel: string) => {
++      if (channel === "zns:reverse") return { ok: true, names };
++      if (channel === "zns:resolve") return { ok: true, address: resolved };
++      return { ok: false, reason: "not-found" };
++    });
++
++  const props = (toaddr: ToAddrClass, onStatusChange: jest.Mock) => ({
++    toaddr,
++    fiat: { currency: "USD" as const, price: 100 },
++    updateToField: jest.fn(),
++    updateZnsAlias: jest.fn(),
++    fromAmount: 10,
++    maxAmount: 10,
++    setMaxAmount: jest.fn(),
++    onStatusChange,
++    serverChainName: ServerChainNameEnum.testChainName,
++    block: 1_000_000,
++    currencyName: "TAZ",
++    addAddressBookEntry: jest.fn(),
++  });
++
++  it("shows the name of a pasted address", async () => {
++    answer(["kzgpu"], ADDR);
++    const toaddr = Object.assign(new ToAddrClass(), { to: ADDR, amount: 0.001 });
++    render(<ToAddrBox {...props(toaddr, jest.fn())} />);
++    expect(await screen.findByText("kzgpu.zcash")).toBeInTheDocument();
++    expect(ipcRenderer.invoke).toHaveBeenCalledWith("zns:reverse", ADDR, ServerChainNameEnum.testChainName);
++  });
++
++  it("keeps Send off for a substituted address until the user pays it anyway", async () => {
++    answer(["mallory"], ADDR);
++    const toaddr = Object.assign(new ToAddrClass(), { to: ADDR, amount: 0.001, label: "kzgpu.zcash" });
++    const onStatusChange = jest.fn();
++    render(<ToAddrBox {...props(toaddr, onStatusChange)} />);
++    expect(await screen.findByRole("alert")).toHaveTextContent("belongs to mallory.zcash");
++    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({ valid: false })));
++    fireEvent.click(screen.getByRole("checkbox", { name: /pay this address anyway/i }));
++    await waitFor(() => expect(onStatusChange).toHaveBeenLastCalledWith(expect.objectContaining({ valid: true })));
++  });
++});
+diff --git a/src/components/send/components/RecipientCheck.tsx b/src/components/send/components/RecipientCheck.tsx
+new file mode 100644
+index 0000000..3cda74c
+--- /dev/null
++++ b/src/components/send/components/RecipientCheck.tsx
+@@ -0,0 +1,190 @@
++import React, { useEffect, useState } from "react";
++import { CheckIcon, HelpCircleIcon, ShieldAlertIcon } from "lucide-react";
++import cstyles from "../../common/Common.module.css";
++import Icon from "../../ui/Icon";
++import { Badge } from "../../ui/Badge";
++import { ServerChainNameEnum, ToAddrClass } from "../../appstate";
++import { checkRecipient, RecipientStatus } from "../../../utils/recipientCheck";
++
++/** The check of one recipient: undefined while it runs or when there is nothing to check. */
++export function useRecipientCheck(
++  address: string,
++  chain: ServerChainNameEnum | "",
++  claimedLabel: string,
++  enabled: boolean,
++): RecipientStatus | undefined {
++  const [status, setStatus] = useState<RecipientStatus | undefined>(undefined);
++  useEffect(() => {
++    setStatus(undefined);
++    if (!enabled || !address) return;
++    let cancelled = false;
++    checkRecipient(address, chain, claimedLabel || undefined)
++      .then((s) => {
++        if (!cancelled) setStatus(s);
++      })
++      .catch(() => {
++        if (!cancelled) setStatus({ kind: "error" });
++      });
++    return () => {
++      cancelled = true;
++    };
++  }, [address, chain, claimedLabel, enabled]);
++  return status;
++}
++
++const box = (border: string, background: string): React.CSSProperties => ({
++  display: "flex",
++  flexDirection: "column",
++  gap: 6,
++  padding: "8px 10px",
++  marginTop: 6,
++  border: `1px solid ${border}`,
++  background,
++  borderRadius: 4,
++});
++
++type RecipientCheckLineProps = {
++  status: RecipientStatus | undefined;
++  /** For a mismatch: the user said to pay anyway. */
++  accepted: boolean;
++  onAccept: (accepted: boolean) => void;
++};
++
++/** Under the recipient field: whose address this is, by Zcash Names. */
++export const RecipientCheckLine: React.FC<RecipientCheckLineProps> = ({ status, accepted, onAccept }) => {
++  if (!status) return null;
++  if (status.kind === "verified") {
++    const profile = status.profile;
++    return (
++      <div
++        role="status"
++        aria-label="Recipient verified"
++        style={{ ...box("transparent", "transparent"), padding: "4px 0" }}
++      >
++        <span style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
++          <Badge tone="zns" icon={CheckIcon}>
++            {status.name}
++          </Badge>
++          {profile?.addressVerified && (
++            <span className={cstyles.small}>
++              Zcash.me: address verified{profile.displayName ? ` · ${profile.displayName}` : ""}
++            </span>
++          )}
++          {profile && !profile.addressVerified && profile.displayName && (
++            <span className={`${cstyles.small} ${cstyles.sublight}`}>Zcash.me: {profile.displayName}</span>
++          )}
++        </span>
++        <span className={`${cstyles.small} ${cstyles.sublight}`}>
++          This address belongs to {status.name}: checked both ways in Zcash Names.
++        </span>
++      </div>
++    );
++  }
++  if (status.kind === "label-mismatch") {
++    const owner = status.actualNames.length > 0 ? status.actualNames.join(", ") : "no one in Zcash Names";
++    return (
++      <div role="alert" aria-label="Recipient mismatch" style={box("#d33", "rgba(221, 51, 51, 0.12)")}>
++        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
++          <Icon icon={ShieldAlertIcon} size="sm" />
++          <strong>
++            The request says {status.claimed}, but this address belongs to {owner}.
++          </strong>
++        </span>
++        <span className={cstyles.small}>
++          Someone may have swapped the address. Send stays off until you confirm that you still want to pay it.
++        </span>
++        <label className={cstyles.small} style={{ display: "flex", alignItems: "center", gap: 6 }}>
++          <input
++            type="checkbox"
++            aria-label="Pay this address anyway"
++            checked={accepted}
++            onChange={(e) => onAccept(e.target.checked)}
++          />
++          I checked the address myself: pay it anyway
++        </label>
++      </div>
++    );
++  }
++  if (status.kind === "unknown") {
++    return (
++      <div
++        role="status"
++        className={`${cstyles.small} ${cstyles.sublight}`}
++        style={{ ...box("transparent", "transparent"), padding: "4px 0" }}
++      >
++        <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
++          <Icon icon={HelpCircleIcon} size="sm" />
++          Recipient not found in Zcash Names.
++        </span>
++      </div>
++    );
++  }
++  return (
++    <div role="status" className={`${cstyles.small} ${cstyles.sublight}`} style={{ padding: "4px 0" }}>
++      Could not check this address in Zcash Names right now.
++    </div>
++  );
++};
++
++/** What the checks of several recipients add up to. */
++export type RecipientTally = { total: number; verified: number; unknown: number; mismatch: number; error: number };
++
++export function tallyRecipients(statuses: (RecipientStatus | undefined)[]): RecipientTally {
++  const tally: RecipientTally = { total: statuses.length, verified: 0, unknown: 0, mismatch: 0, error: 0 };
++  for (const s of statuses) {
++    if (s?.kind === "verified") tally.verified++;
++    else if (s?.kind === "label-mismatch") tally.mismatch++;
++    else if (s?.kind === "unknown") tally.unknown++;
++    else if (s?.kind === "error") tally.error++;
++  }
++  return tally;
++}
++
++/** Above a batch (a zhost invoice pays several machines): how many recipients are known by name. */
++export const RecipientSummary: React.FC<{ rows: ToAddrClass[]; chain: ServerChainNameEnum | "" }> = ({
++  rows,
++  chain,
++}) => {
++  const [statuses, setStatuses] = useState<(RecipientStatus | undefined)[]>([]);
++  const key = rows.map((r) => `${r.to}|${r.znsAlias ? "" : r.label}`).join(",");
++  useEffect(() => {
++    // One recipient has its own line under the field; the sum is for a batch.
++    if (rows.length < 2) {
++      setStatuses([]);
++      return;
++    }
++    let cancelled = false;
++    const filled = rows.filter((r) => !!r.to);
++    Promise.all(
++      filled.map((r) =>
++        r.znsAlias
++          ? Promise.resolve<RecipientStatus>({ kind: "verified", name: r.znsAlias })
++          : checkRecipient(r.to, chain, r.label || undefined).catch((): RecipientStatus => ({ kind: "error" })),
++      ),
++    ).then((s) => {
++      if (!cancelled) setStatuses(s);
++    });
++    return () => {
++      cancelled = true;
++    };
++    // eslint-disable-next-line react-hooks/exhaustive-deps
++  }, [key, chain]);
++  if (rows.length < 2 || statuses.length < 2) return null;
++  const t = tallyRecipients(statuses);
++  const parts = [
++    `✅ ${t.verified} verified by name`,
++    `❔ ${t.unknown} unknown`,
++    ...(t.mismatch ? [`⚠️ ${t.mismatch} mismatched`] : []),
++    ...(t.error ? [`${t.error} not checked`] : []),
++  ];
++  return (
++    <div
++      role="status"
++      aria-label="Recipients summary"
++      className={cstyles.small}
++      style={box(t.mismatch ? "#d33" : "transparent", t.mismatch ? "rgba(221, 51, 51, 0.12)" : "transparent")}
++    >
++      {t.total} recipients: {parts.join(", ")}
++    </div>
++  );
++};
+diff --git a/src/components/send/components/ToAddrBox.tsx b/src/components/send/components/ToAddrBox.tsx
+index d0351cf..0c5c4d6 100644
+--- a/src/components/send/components/ToAddrBox.tsx
++++ b/src/components/send/components/ToAddrBox.tsx
+@@ -14,6 +14,7 @@ import { ZEC_SWAP_CHAIN } from "../../appstate/classes/AddressBookEntryClass";
+ import RecipientStatusType from "./RecipientStatusType";
+ import { recipientVerdict } from "../recipientVerdict";
+ import NameResult, { NameLookup, nameQueryOf, useNameLookup } from "./NameResult";
++import { RecipientCheckLine, useRecipientCheck } from "./RecipientCheck";
+ import {
+   ArrowUpDownIcon,
+   BookUserIcon,
+@@ -194,6 +195,31 @@ const ToAddrBox = ({
+   const nameQuery = znsAlias ? "" : nameQueryOf(toLocal);
+   const lookup: NameLookup = useNameLookup(nameQuery, serverChainName);
+ 
++  // Whose address this is, by Zcash Names (recipientCheck.ts): for a pasted
++  // address or one from a payment request, whose `label` may claim a name. A
++  // name the user typed and picked was already resolved, so it is not asked
++  // again. A request naming someone the address does not belong to keeps the
++  // row from being sent until the user says to pay it anyway.
++  const recipientCheck = useRecipientCheck(
++    toLocal,
++    serverChainName,
++    toaddr.label,
++    addressIsValid === 1 && !znsAlias && !nameQuery,
++  );
++  const [mismatchAccepted, setMismatchAccepted] = useState<boolean>(false);
++  useEffect(() => {
++    setMismatchAccepted(false);
++  }, [toLocal, toaddr.label]);
++  const mismatchBlocks: boolean = recipientCheck?.kind === "label-mismatch" && !mismatchAccepted;
++  const mismatchBlocksRef = useRef<boolean>(mismatchBlocks);
++  mismatchBlocksRef.current = mismatchBlocks;
++  const lastStatusRef = useRef<RecipientStatusType | null>(null);
++  useEffect(() => {
++    if (lastStatusRef.current) {
++      onStatusChangeRef.current({ ...lastStatusRef.current, valid: lastStatusRef.current.valid && !mismatchBlocks });
++    }
++  }, [mismatchBlocks]);
++
+   const pickName = (name: string, address: string) => {
+     setZnsAlias(name);
+     setToLocal(address);
+@@ -237,11 +263,12 @@ const ToAddrBox = ({
+       // The fee belongs to the transaction, not to this row, so the row no
+       // longer quotes it. It says whether it is ready and what kind of address
+       // it pays; the screen quotes the batch once every row is ready.
+-      onStatusChangeRef.current({
++      lastStatusRef.current = {
+         valid: verdict.valid,
+         addressKind: verdict.addressKind,
+         publicReceiver: verdict.publicReceiver,
+-      });
++      };
++      onStatusChangeRef.current({ ...lastStatusRef.current, valid: verdict.valid && !mismatchBlocksRef.current });
+ 
+       const usdValue: string = Utils.getZecToFiatString(fiat, amountLocal);
+       setUsdValue(usdValue);
+@@ -316,7 +343,7 @@ const ToAddrBox = ({
+     // press meant for one cannot trigger the other. Marked when the row would
+     // stop the batch, so a problem is not hidden by being folded away.
+     const amountProblem: boolean = !!amountError || needsAmount || needsAmountOrMemo;
+-    const rowHasProblem: boolean = addressIsValid !== 1 || amountProblem || !!memoError;
++    const rowHasProblem: boolean = addressIsValid !== 1 || amountProblem || !!memoError || mismatchBlocks;
+     const name: string =
+       (showZns ? znsAlias : shownContactLabel) ||
+       toaddr.label ||
+@@ -492,6 +519,8 @@ const ToAddrBox = ({
+         }
+       />
+ 
++      <RecipientCheckLine status={recipientCheck} accepted={mismatchAccepted} onAccept={setMismatchAccepted} />
++
+       {lookup.kind !== "none" && (
+         <NameResult
+           lookup={lookup}
+diff --git a/src/utils/recipientCheck.test.ts b/src/utils/recipientCheck.test.ts
+new file mode 100644
+index 0000000..dfb1010
+--- /dev/null
++++ b/src/utils/recipientCheck.test.ts
+@@ -0,0 +1,189 @@
++import {
++  checkRecipient,
++  claimedName,
++  nameOfAddress,
++  _clearRecipientCheckCacheForTests,
++  MAX_NAMES_CHECKED,
++} from "./recipientCheck";
++import { _clearZnsCacheForTests } from "./zns";
++import { ServerChainNameEnum } from "../components/appstate";
++
++jest.mock("../electronBridge");
++// eslint-disable-next-line @typescript-eslint/no-require-imports
++const { ipcRenderer } = require("../electronBridge");
++
++const TEST = ServerChainNameEnum.testChainName;
++const ADDR = "utest1kzgpuaddress0000000000000000";
++const OTHER = "utest1someoneelse00000000000000000";
++
++type Answers = {
++  reverse?: unknown;
++  resolve?: Record<string, unknown>;
++  profile?: Record<string, unknown>;
++};
++
++/** Main process stand-in: answers each channel from `answers`. */
++function mainAnswers({ reverse = { ok: true, names: [] }, resolve = {}, profile = {} }: Answers) {
++  ipcRenderer.invoke.mockImplementation(async (channel: string, arg: string) => {
++    if (channel === "zns:reverse") return reverse;
++    if (channel === "zns:resolve") return resolve[arg] ?? { ok: false, reason: "not-found" };
++    if (channel === "zcashme:lookup") return profile[arg] ?? { ok: false, reason: "not-found" };
++    throw new Error(`unexpected channel ${channel}`);
++  });
++}
++
++const calls = (channel: string) =>
++  ipcRenderer.invoke.mock.calls.filter((c: unknown[]) => c[0] === channel).map((c: unknown[]) => c.slice(1));
++
++describe("recipientCheck", () => {
++  beforeEach(() => {
++    _clearRecipientCheckCacheForTests();
++    _clearZnsCacheForTests();
++    ipcRenderer.invoke.mockReset();
++  });
++
++  describe("claimedName", () => {
++    it.each([
++      ["kzgpu.zcash", "kzgpu"],
++      ["KzGPU.ZCASH", "kzgpu"],
++      ["kzgpu.zec", "kzgpu"],
++      ["Coffee shop", null],
++      ["kzgpu", null],
++      ["", null],
++      [undefined, null],
++    ])("claimedName(%j) === %j", (label, expected) => {
++      expect(claimedName(label)).toBe(expected);
++    });
++  });
++
++  it("verified: the reverse name resolves back to the same address", async () => {
++    mainAnswers({ reverse: { ok: true, names: ["kzgpu"] }, resolve: { kzgpu: { ok: true, address: ADDR } } });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "verified", name: "kzgpu.zcash" });
++    expect(calls("zns:reverse")).toEqual([[ADDR, TEST]]);
++    expect(calls("zns:resolve")).toEqual([["kzgpu", TEST]]);
++  });
++
++  it("verified with the Zcash.me profile when the profile lists this address", async () => {
++    mainAnswers({
++      reverse: { ok: true, names: ["kzgpu"] },
++      resolve: { kzgpu: { ok: true, address: ADDR } },
++      profile: { kzgpu: { ok: true, address: ADDR, displayName: "KZ GPU", addressVerified: true } },
++    });
++    expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({
++      kind: "verified",
++      name: "kzgpu.zcash",
++      profile: { displayName: "KZ GPU", addressVerified: true },
++    });
++  });
++
++  it("no profile when Zcash.me lists another address for the name", async () => {
++    mainAnswers({
++      reverse: { ok: true, names: ["kzgpu"] },
++      resolve: { kzgpu: { ok: true, address: ADDR } },
++      profile: { kzgpu: { ok: true, address: OTHER, addressVerified: true } },
++    });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "verified", name: "kzgpu.zcash" });
++  });
++
++  it("label-mismatch: the request claims a name the address does not carry", async () => {
++    mainAnswers({ reverse: { ok: true, names: ["mallory"] }, resolve: { mallory: { ok: true, address: ADDR } } });
++    expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({
++      kind: "label-mismatch",
++      claimed: "kzgpu.zcash",
++      actualNames: ["mallory.zcash"],
++    });
++  });
++
++  it("label-mismatch with no owner at all", async () => {
++    mainAnswers({ reverse: { ok: true, names: [] } });
++    expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({
++      kind: "label-mismatch",
++      claimed: "kzgpu.zcash",
++      actualNames: [],
++    });
++  });
++
++  it("unknown: no name points at the address", async () => {
++    mainAnswers({ reverse: { ok: true, names: [] } });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "unknown" });
++    expect(calls("zcashme:lookup")).toEqual([]);
++  });
++
++  it("a label that is not written as a name claims nothing", async () => {
++    mainAnswers({ reverse: { ok: true, names: [] } });
++    expect(await checkRecipient(ADDR, TEST, "Coffee shop")).toEqual({ kind: "unknown" });
++  });
++
++  it("drops a reverse name whose forward lookup gives another address", async () => {
++    mainAnswers({
++      reverse: { ok: true, names: ["liar", "kzgpu"] },
++      resolve: { liar: { ok: true, address: OTHER }, kzgpu: { ok: true, address: ADDR } },
++    });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "verified", name: "kzgpu.zcash" });
++    mainAnswers({ reverse: { ok: true, names: ["liar"] }, resolve: { liar: { ok: true, address: OTHER } } });
++    _clearRecipientCheckCacheForTests();
++    _clearZnsCacheForTests();
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "unknown" });
++    expect(await checkRecipient(ADDR, TEST, "liar.zcash")).toMatchObject({ kind: "label-mismatch" });
++  });
++
++  it("error: the indexer cannot be reached", async () => {
++    mainAnswers({ reverse: { ok: false, reason: "network" } });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "error" });
++  });
++
++  it("error when every forward check fails on the network", async () => {
++    mainAnswers({ reverse: { ok: true, names: ["kzgpu"] }, resolve: { kzgpu: { ok: false, reason: "network" } } });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "error" });
++  });
++
++  describe("without a reverse answer, a claimed name is still checked the forward way", () => {
++    it("confirms it", async () => {
++      mainAnswers({ reverse: { ok: false, reason: "network" }, resolve: { kzgpu: { ok: true, address: ADDR } } });
++      expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({ kind: "verified", name: "kzgpu.zcash" });
++    });
++
++    it("catches it pointing elsewhere", async () => {
++      mainAnswers({ reverse: { ok: false, reason: "network" }, resolve: { kzgpu: { ok: true, address: OTHER } } });
++      expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({
++        kind: "label-mismatch",
++        claimed: "kzgpu.zcash",
++        actualNames: [],
++      });
++    });
++
++    it("says error when that fails too", async () => {
++      mainAnswers({ reverse: { ok: false, reason: "network" }, resolve: { kzgpu: { ok: false, reason: "network" } } });
++      expect(await checkRecipient(ADDR, TEST, "kzgpu.zcash")).toEqual({ kind: "error" });
++    });
++  });
++
++  it("asks nothing for an address that is not unified", async () => {
++    mainAnswers({});
++    expect(await checkRecipient("tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU", TEST)).toEqual({ kind: "unknown" });
++    expect(ipcRenderer.invoke).not.toHaveBeenCalled();
++  });
++
++  it("caches the answer: a second check does not ask the indexer again", async () => {
++    mainAnswers({ reverse: { ok: true, names: ["kzgpu"] }, resolve: { kzgpu: { ok: true, address: ADDR } } });
++    await checkRecipient(ADDR, TEST);
++    await checkRecipient(ADDR, TEST);
++    expect(await nameOfAddress(ADDR, TEST)).toBe("kzgpu.zcash");
++    expect(calls("zns:reverse")).toHaveLength(1);
++    expect(calls("zcashme:lookup")).toHaveLength(1);
++  });
++
++  it("does not cache a failed lookup", async () => {
++    mainAnswers({ reverse: { ok: false, reason: "network" } });
++    await checkRecipient(ADDR, TEST);
++    await checkRecipient(ADDR, TEST);
++    expect(calls("zns:reverse")).toHaveLength(2);
++  });
++
++  it("checks at most MAX_NAMES_CHECKED names and ignores malformed ones", async () => {
++    const many = Array.from({ length: MAX_NAMES_CHECKED + 3 }, (_v, i) => `n${i}`);
++    mainAnswers({ reverse: { ok: true, names: ["Bad!", ...many] } });
++    expect(await checkRecipient(ADDR, TEST)).toEqual({ kind: "unknown" });
++    expect(calls("zns:resolve")).toHaveLength(MAX_NAMES_CHECKED);
++  });
++});
+diff --git a/src/utils/recipientCheck.ts b/src/utils/recipientCheck.ts
+new file mode 100644
+index 0000000..eeecdc5
+--- /dev/null
++++ b/src/utils/recipientCheck.ts
+@@ -0,0 +1,152 @@
++// Who a payment goes to, checked before it is sent.
++//
++// A payment request (ZIP 321) or a pasted address is a long string nobody can
++// read. Zcash Names (ZNS) can say whose it is:
++//   1. reverse lookup: the names the resolver lists for the address;
++//   2. each of those names resolved the forward way must give back the same
++//      address — the resolver is not taken at its word;
++//   3. a request whose `label` claims a name ("kzgpu.zcash") the address does
++//      not carry is a substitution, and the Send screen says so loudly;
++//   4. for a verified name, the Zcash.me profile (display name, "address
++//      verified") is shown, but only when its address is this same address.
++//
++// The network calls are made by the main process ("zns:reverse",
++// "zns:resolve", "zcashme:lookup"), as for every other lookup in the app.
++// Answers are cached so a re-rendering screen does not hammer the indexer.
++
++import { ServerChainNameEnum } from "../components/appstate";
++import { ipcRenderer } from "../electronBridge";
++import { extractZnsName, resolveZnsAlias } from "./zns";
++
++export type ZcashMeProfile = { displayName?: string; addressVerified: boolean };
++
++export type RecipientStatus =
++  | { kind: "verified"; name: string; profile?: ZcashMeProfile }
++  // The request names someone the address does not belong to: a substitution.
++  | { kind: "label-mismatch"; claimed: string; actualNames: string[] }
++  // No name points at this address.
++  | { kind: "unknown" }
++  // The lookup could not be made; nothing is known either way.
++  | { kind: "error" };
++
++type ReverseResult = { ok: true; names: string[] } | { ok: false; reason: string };
++type ProfileResult =
++  | { ok: true; address: string; displayName?: string; addressVerified: boolean }
++  | { ok: false; reason: string };
++
++const CACHE_TTL_MS = 5 * 60 * 1000;
++/** At most this many names of one address are checked the forward way. */
++export const MAX_NAMES_CHECKED = 5;
++const NAME_RE = /^[a-z0-9]{1,62}$/;
++/** Addresses ZNS registers: unified ones. Any other kind carries no name. */
++const UNIFIED_RE = /^(u1|utest1|uregtest1)[0-9a-z]+$/;
++
++const namesCache: Map<string, { names: string[]; expiresAt: number }> = new Map();
++const profileCache: Map<string, { profile: ZcashMeProfile | null; expiresAt: number }> = new Map();
++
++/** "kzgpu.zcash" → "kzgpu.zcash"; the form every name is shown in. */
++export const displayName = (bare: string): string => `${bare}.zcash`;
++
++/**
++ * The name a request's label claims, bare: "KzGPU.zcash" or "kzgpu.zec" give
++ * "kzgpu". A label that is not written as a name ("Coffee shop") claims
++ * nothing and is left alone.
++ */
++export function claimedName(label?: string): string | null {
++  if (!label) return null;
++  return extractZnsName(label);
++}
++
++/**
++ * The names that point at `address`, each checked the forward way; null when
++ * the lookup could not be made at all.
++ */
++export async function verifiedNames(address: string, chain: ServerChainNameEnum | ""): Promise<string[] | null> {
++  if (!UNIFIED_RE.test(address)) return [];
++  const key = `${chain}:${address}`;
++  const cached = namesCache.get(key);
++  if (cached && cached.expiresAt > Date.now()) return cached.names;
++
++  const reverse: ReverseResult | undefined = await ipcRenderer.invoke("zns:reverse", address, chain);
++  if (!reverse?.ok || !Array.isArray(reverse.names)) return null;
++  const candidates = [...new Set(reverse.names.filter((n) => typeof n === "string" && NAME_RE.test(n)))].slice(
++    0,
++    MAX_NAMES_CHECKED,
++  );
++
++  const forward = await Promise.all(candidates.map((name) => resolveZnsAlias(name, chain, { fresh: true })));
++  const names = candidates.filter((_name, i) => {
++    const r = forward[i];
++    return r.ok && r.address === address;
++  });
++  // A name the forward lookup could not reach is neither confirmed nor
++  // refuted. With nothing confirmed, the whole answer is "could not check".
++  if (names.length === 0 && forward.some((r) => !r.ok && r.reason === "network")) return null;
++
++  namesCache.set(key, { names, expiresAt: Date.now() + CACHE_TTL_MS });
++  return names;
++}
++
++/** The Zcash.me profile of `name`, when it lists this same address; otherwise undefined. */
++async function profileFor(name: string, address: string): Promise<ZcashMeProfile | undefined> {
++  const key = `${name}:${address}`;
++  const cached = profileCache.get(key);
++  if (cached && cached.expiresAt > Date.now()) return cached.profile ?? undefined;
++
++  const res: ProfileResult | undefined = await ipcRenderer.invoke("zcashme:lookup", name);
++  if (!res?.ok && res?.reason === "network") return undefined; // asked again next time
++  const profile: ZcashMeProfile | null =
++    res?.ok && res.address === address
++      ? { displayName: res.displayName, addressVerified: res.addressVerified === true }
++      : null;
++  profileCache.set(key, { profile, expiresAt: Date.now() + CACHE_TTL_MS });
++  return profile ?? undefined;
++}
++
++/**
++ * What can be said about paying `address`, given the `claimedLabel` of the
++ * request that asked for it, if any.
++ */
++export async function checkRecipient(
++  address: string,
++  chain: ServerChainNameEnum | "",
++  claimedLabel?: string,
++): Promise<RecipientStatus> {
++  const claimed = claimedName(claimedLabel);
++  let names: string[] | null = await verifiedNames(address, chain);
++
++  if (names === null) {
++    // No reverse answer. A claimed name can still be checked the forward way:
++    // it is enough to confirm the claim, or to catch it pointing elsewhere.
++    if (!claimed) return { kind: "error" };
++    const r = await resolveZnsAlias(claimed, chain, { fresh: true });
++    if (!r.ok && r.reason === "network") return { kind: "error" };
++    names = r.ok && r.address === address ? [claimed] : [];
++    if (names.length === 0) {
++      return { kind: "label-mismatch", claimed: displayName(claimed), actualNames: [] };
++    }
++  }
++
++  if (claimed && !names.includes(claimed)) {
++    return { kind: "label-mismatch", claimed: displayName(claimed), actualNames: names.map(displayName) };
++  }
++  if (names.length === 0) return { kind: "unknown" };
++
++  const name = claimed ?? names[0];
++  const profile = await profileFor(name, address);
++  return profile
++    ? { kind: "verified", name: displayName(name), profile }
++    : { kind: "verified", name: displayName(name) };
++}
++
++/** The verified name of `address` for showing in History, or null. */
++export async function nameOfAddress(address: string, chain: ServerChainNameEnum | ""): Promise<string | null> {
++  const names = await verifiedNames(address, chain);
++  return names && names.length > 0 ? displayName(names[0]) : null;
++}
++
++/** Test-only: drop all cached entries. */
++export function _clearRecipientCheckCacheForTests(): void {
++  namesCache.clear();
++  profileCache.clear();
++}
+-- 
+2.51.2.windows.1
+

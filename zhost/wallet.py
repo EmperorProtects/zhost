@@ -200,6 +200,24 @@ class Wallet:
             raise WalletError("wallet getnewaddress: unexpected or transparent address")
         return addr
 
+    def owns_address(self, name, address):
+        """True, если адрес выведен из ключа кошелька name (z_validateaddress -> ismine).
+
+        Нужно для ZNS: платёж на адрес имени засчитывается, только если ключ просмотра
+        машины видит этот адрес. Недопустимый адрес -> False. Наблюдатель, который ещё не
+        подхватил свой ключ (первые 30-60 с), тоже отвечает False: вызывающий повторяет."""
+        _check_name(name)
+        _check_address(address)
+        res = self._call("z_validateaddress", [address], wallet=name)
+        if not isinstance(res, dict):
+            raise WalletError("wallet z_validateaddress: unexpected result")
+        if res.get("isvalid") is not True:
+            return False
+        mine = res.get("ismine")
+        if not isinstance(mine, bool):
+            raise WalletError("wallet z_validateaddress: unexpected result")
+        return mine
+
     def wallets(self):
         """Имена кошельков, известных демону (listwallets)."""
         names = self._call("listwallets", [])

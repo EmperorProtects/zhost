@@ -25,6 +25,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from zhost import net
 from zhost.wallet import Wallet, _is_shielded
 
 DEFAULT_STATE = os.path.join("var", "agent.json")
@@ -205,7 +206,7 @@ class Agent:
         if auth:
             req.add_header("Authorization", "Bearer " + str(self.state.get("token", "")))
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with net.opener().open(req, timeout=timeout) as resp:
                 out = resp.read(limit + 1)
         except urllib.error.HTTPError as e:
             raise AgentError("http %d" % e.code) from None
@@ -550,6 +551,10 @@ def _service_url():
     url = os.environ.get("ZHOST_SERVICE", "")
     if not url:
         raise SystemExit("ZHOST_SERVICE is not set")
+    try:
+        net.opener()  # неверный прокси или сертификат: сказать сразу, а не "network error" в цикле
+    except (ValueError, OSError):
+        raise SystemExit("bad ZHOST_PROXY (socks5h://host:port) or ZHOST_CA (PEM file)") from None
     return url
 
 

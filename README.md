@@ -98,8 +98,9 @@ customer (cli)            service                  agent (owner's machine)
   owner's key. It can see incoming payments and produce new addresses, but it cannot
   spend. The service wallet has no spending keys of any machine or customer.
 - **A new address per invoice line**, so two invoices cannot be linked by address.
-  Exception: a machine whose owner bound a ZNS name gets that name's address in every
-  invoice (see [ZNS names and payment links](#zns-names-and-payment-links-for-zingo)).
+  Exception, only when the customer asks for it with `--zns`: a machine whose owner
+  bound a ZNS name then gets that name's address (see
+  [ZNS names and payment links](#zns-names-and-payment-links-for-zingo)).
 - **Encrypted memo** carries the deploy id (32 hex characters) and nothing else. It is
   how a payment is tied to a deployment.
 - **No custom cryptography.** All Zcash work goes through a ready-made wallet. This
@@ -133,10 +134,16 @@ Two additions let a customer pay from an ordinary wallet and see who the recipie
   service resolves the name once through the Zcash Names resolver (testnet by default,
   `--zns-url` / `ZHOST_ZNS_URL` to change), stores the unified address, and checks in the
   background that this address belongs to the machine's viewing key (`z_validateaddress`,
-  field `ismine`, in the machine's watch-only wallet). Only after that check does the
+  field `ismine`, in the machine's watch-only wallet). Only after that check can the
   machine's invoice line use the name's address instead of a fresh one. A wallet can then
   check the recipient: reverse lookup of the address gives the name, and the `label` in the
   link must match it.
+- **The customer decides.** By default every invoice line gets a fresh address, name or no
+  name. The name's address is used only for a deploy or job the customer started with
+  `--zns` (`zns=1` in the request); its extensions follow the same choice. The reason: a
+  name has one address, so it repeats from invoice to invoice and such invoices can be
+  linked by address. The customer who wants the recipient checked in the wallet accepts
+  that for their own deploy; nobody else's invoices change.
 - **Why the ownership check.** Payments are credited only when the machine's viewing key sees
   them. If an owner registered someone else's name, customers would pay an address the
   service cannot see, and the app would never start. A name whose address does not belong
@@ -161,8 +168,11 @@ Known leaks, stated plainly:
 
 - **IP address.** The customer's IP is visible to the service at the TCP level. The
   service does not record it (the HTTP server's access log is switched off, proxy
-  headers are not read), but Tor or a VPN is not built in. An operator who wanted to
-  log addresses could do so outside this code.
+  headers are not read), but an operator who wanted to log addresses could do so
+  outside this code. To take the address away rather than trust the operator, the
+  client and the agent can reach the service through Tor: set `ZHOST_PROXY` (see
+  [Encryption and Tor](#encryption-and-tor)). This is off by default, and it does not
+  cover visitors of the app or the wallet's own connections.
 - **Code is not hidden.** The service stores the archive and every machine owner
   receives it.
 - **The app and machine addresses are public** to anyone who knows them.
@@ -173,19 +183,33 @@ Known leaks, stated plainly:
   the invoice (payment addresses, amounts, machine addresses) and the report, and
   request invoices for that deploy. It is not in the public link: the single address
   uses a separate random public id, which opens only the app and none of these.
-- **The viewing key travels in plain HTTP at registration.** Anyone on the network
-  path between the agent and the service can copy it and watch that wallet. In the
-  two-machine run the path was a private Tailscale network.
+- **Plain HTTP by default.** Without TLS the viewing key at registration, agent
+  tokens, deploy ids and archives cross the network in the clear; anyone on the path
+  can copy them. The service can serve HTTPS (`--tls-cert`, `--tls-key`) or sit behind
+  an onion address; both are optional. In the two-machine run the path was a private
+  Tailscale network and plain HTTP. The service's requests to the copies (availability
+  check and the single address) are always plain HTTP.
 - **The lightwalletd server** used by the wallets sees the IP address of the
   customer's wallet when the payment is sent.
 - **The number of recipients leaks in part:** the size of a shielded transaction grows
   with the number of outputs, so a payment to five machines looks different from a
-  payment to one.
-- **A ZNS name trades unlinkability for a checkable recipient.** A machine with a verified
-  name receives every payment on the same public address, so invoices and payments to that
-  machine can be linked by address by anyone who sees them (customers comparing invoices,
-  anyone the link is shared with). On chain the payments stay shielded. Machines without a
-  name keep a fresh address per line. Opting in is the owner's choice.
+  payment to one. `pay --pad N` adds 1-zatoshi outputs to the customer's own fresh
+  addresses up to N recipients, so every payment of up to N machines has the same
+  number of outputs. It is off by default because the fee grows (5000 zatoshi per
+  output), and the padded size itself still says "at most N".
+- **The single address shows the app's traffic to the service.** The balancer reads and
+  forwards every request and answer. Visitors who do not want that use a machine's
+  direct address, which shows their IP to that machine instead. One of the two always
+  sees the traffic; nothing here hides it from both.
+- **The machine owner sees the code and the traffic of the app.** This cannot be fixed
+  in this design: the machine has to run the code. Hiding it needs hardware enclaves,
+  which are not used.
+- **A ZNS name trades unlinkability for a checkable recipient.** A name has one public
+  address. Invoices of deploys started with `--zns` carry that address for a machine with
+  a verified name, so those invoices can be linked by address by anyone who sees them
+  (customers comparing invoices, anyone the link is shared with). On chain the payments
+  stay shielded. It takes two choices: the owner binds a name and the customer asks for
+  it. Without `--zns` every line has a fresh address.
 
 What is stored: the database has no viewing keys and no agent tokens (only a SHA-256
 hash of each token), no accounts, no IP addresses. The agent keeps its token in its
@@ -306,8 +330,50 @@ python3 -m zhost.service --db var/zhost.db --host 127.0.0.1 --port 8080
 `ZHOST_WALLET` has the form `http://login:password@host:port` (the example assumes
 `.cookie` holds `login:password` on one line). Flags: `--db` (default `var/zhost.db`),
 `--host` (default `127.0.0.1`; use the LAN address for agents on other machines),
-`--port` (default 8080), `--wallet`, `--register-secret`. Without a registration secret
-the service prints a warning and anyone who can reach it can register a machine.
+`--port` (default 8080), `--wallet`, `--register-secret`, `--tls-cert` and `--tls-key`.
+Without a registration secret the service prints a warning and anyone who can reach it
+can register a machine.
+
+#### Encryption and Tor
+
+Both are optional and off by default.
+
+**HTTPS.** Give the service a certificate and its key; clients and agents then use an
+`https://` address. For a self-signed certificate they also need the certificate file:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes -keyout var/tls.key -out var/tls.pem \
+    -days 30 -subj /CN=zhost -addext "subjectAltName=IP:<address of the service>"
+python3 -m zhost.service ... --tls-cert var/tls.pem --tls-key var/tls.key
+
+export ZHOST_SERVICE=https://<address of the service>:8080
+export ZHOST_CA=/path/to/tls.pem      # client and agent; not needed for a public CA
+```
+
+**Tor.** The client and the agent can send every request to the service through a
+SOCKS5 proxy. The host name goes to the proxy unresolved, so `.onion` addresses work
+and no DNS request leaves the machine. A wrong `ZHOST_PROXY` value is an error; the
+request is never sent directly instead. Redirects are not followed. Give the proxy
+as an IP address: a host name for the proxy itself would be resolved locally.
+
+```
+export ZHOST_PROXY=socks5h://127.0.0.1:9050      # a local Tor
+```
+
+To give the service an onion address, keep it on `127.0.0.1` and add to `torrc`:
+
+```
+HiddenServiceDir /var/lib/tor/zhost/
+HiddenServicePort 80 127.0.0.1:8080
+```
+
+Then `ZHOST_SERVICE=http://<name>.onion` with `ZHOST_PROXY` set: the service does not
+see the client's IP, the client does not learn the service's IP, and Tor encrypts the
+path, so TLS is not needed on top. What Tor does not cover here: the service's own
+requests to the copies and to the ZNS resolver, Docker pulling base images on a
+machine, the wallet's connection to lightwalletd, and visitors of the app (they need
+Tor Browser and the onion single address). Machine addresses (`--base-url`) cannot be
+`.onion`.
 
 ### 3. Agent (machine owner)
 
@@ -367,12 +433,17 @@ python3 -m zhost.cli report <deploy_id>               # available time and share
 ```
 
 - `deploy` takes `--port` (the port the app listens on inside the container, default
-  8080) and `--no-wait` (do not wait for the invoice). Files that look like secrets
+  8080), `--no-wait` (do not wait for the invoice) and `--zns` (pay machines that have
+  a ZNS name on the name's address, so a wallet can check the recipient; `job` takes
+  it too). Files that look like secrets
   (`.env`, `*.key`, `*.pem`, `.cookie` and similar) and the directories `.git`, `var`,
   `__pycache__`, `node_modules` are left out of the archive.
 - `pay` refuses to send more than `--max-zat` zatoshi in total (default 1000000, which
   is 0.01 ZEC) and refuses invoices with more than 16 lines. If the outcome of a
-  payment is unknown it says so and must not be re-run blindly.
+  payment is unknown it says so and must not be re-run blindly. `--pad N` (up to 16)
+  pads the transaction with outputs to the customer's own addresses up to N recipients
+  to hide how many machines are paid; each extra output costs 5000 zatoshi of fee and
+  leaves a 1-zatoshi note in the wallet that is not worth spending.
 - `example/` is a static page served by `python -m http.server` on port 8080.
 - Open the URL from `status` in a browser once the state is `running`.
 - Client messages are currently printed in Russian.
@@ -397,7 +468,7 @@ python3 -m compileall -q zhost tests
 python3 -m unittest discover -s tests
 ```
 
-About 400 unit tests; all pass on Python 3.14 on Linux. They need neither Docker nor a
+About 620 unit tests; all pass on Python 3.14 on Linux. They need neither Docker nor a
 wallet: Docker and the wallet daemon are replaced by stand-ins. They cover amount and
 share arithmetic, the database schema, HTTP handling and limits, payment matching
 (memo, duplicates, under- and overpayment), the agent's start/stop decisions and
@@ -530,6 +601,22 @@ Other:
     but the owner's compute time is lost. A job that exits non-zero is not billed.
     There is no service-side timeout for a job whose machine went offline.
 
+### Encryption, Tor and padding (added last)
+
+- **HTTPS:** unit tests with a real self-signed certificate, and one live run of a
+  separate service instance: a client with the certificate got an answer, a client
+  without it and a plain-HTTP client got nothing. The two-machine stand itself still
+  runs on plain HTTP; the agent was not run over HTTPS live.
+- **Tor:** **not run with a real Tor** (it is not installed on the development
+  machine). The SOCKS5 code is tested against a stand-in proxy: the host name reaches
+  the proxy unresolved, a refused connection is an error and not a direct request,
+  HTTPS works through the proxy. No onion service was set up.
+- **Padding:** run once on testnet: a two-machine invoice paid with `--pad 4`, both
+  machines credited; the fee was 25000 zatoshi against 15000 without padding and the
+  transaction was 18634 bytes against 12322. The first attempt failed because the wallet
+  refuses the same address twice in one transaction, hence one fresh address per
+  padding output.
+
 ### ZNS names and payment links (added last, partly run live)
 
 - Covered by unit tests with stand-ins for the resolver and the wallet. Run live on
@@ -542,6 +629,7 @@ Other:
   so a payment to a name's address and the `label` in the link are covered by unit tests
   only; opening the link in Zingo PC and the Zingo patch in `zingo/` were not run on
   this side.
+- The customer's choice (`--zns`, off by default) is covered by unit tests only.
 - A machine in the self-wallet mode cannot bind a name: the ownership check needs the
   machine's viewing key, which the service does not have in that mode.
 - No QR code is printed; `qrencode -t ANSIUTF8 '<link>'` can draw one.
@@ -593,7 +681,12 @@ the machine, closing outbound network access, quotas.
   extension); the self-wallet mode, the load balancer and the public id were reviewed, the
   findings fixed, and a second security review (which ran attacks against the code)
   found nothing critical or high; its five cheaper findings were fixed and not
-  reviewed again. The GPU job was not reviewed.
+  reviewed again. The GPU job was not reviewed. HTTPS, the SOCKS5 proxy and payment
+  padding had one security review: its high finding (an agent could be redirected past
+  the proxy) and the cheap ones were fixed and not reviewed again; one finding is left
+  open (a client can hold a connection slot by sending the TLS handshake or the request
+  headers one byte at a time, as it could before TLS). The ZNS code merged from the
+  teammate's branch and the customer's `--zns` choice were not reviewed.
 - **Third-party software:** `zecd` (wallet) and Docker are used as external programs;
   no third-party code is included in this repository.
 

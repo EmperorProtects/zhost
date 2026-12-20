@@ -66,7 +66,10 @@ CREATE TABLE IF NOT EXISTS deploy (
     public_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
         CHECK(typeof(public_id) = 'text' AND length(public_id) = 32
               AND public_id NOT GLOB '*[^0-9a-f]*'
-              AND instr(CAST(public_id AS BLOB), x'00') = 0)
+              AND instr(CAST(public_id AS BLOB), x'00') = 0),
+    -- 1: заказчик попросил адреса ZNS-имён машин (их проверяет кошелёк, но они повторяются
+    -- из счёта в счёт); 0: каждой строке счёта новый адрес
+    zns INTEGER NOT NULL DEFAULT 0 CHECK(zns IN (0, 1))
 );
 CREATE TABLE IF NOT EXISTS replica (
     deploy_id TEXT NOT NULL REFERENCES deploy(id),
@@ -175,6 +178,9 @@ def connect(path):
     if not any(r["name"] == "public_id" for r in conn.execute("PRAGMA table_info(deploy)")):
         conn.close()
         raise RuntimeError("база старой схемы (нет deploy.public_id): создайте её заново")
+    if not any(r["name"] == "zns" for r in conn.execute("PRAGMA table_info(deploy)")):
+        conn.close()
+        raise RuntimeError("база старой схемы (нет deploy.zns): создайте её заново")
     try:
         _migrate_invoice_line(conn)
     except BaseException:

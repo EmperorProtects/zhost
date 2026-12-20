@@ -162,6 +162,14 @@ class CliTest(unittest.TestCase):
             names = sorted(tar.getnames())
         self.assertEqual(names, ["Dockerfile", "sub/a.txt"])
 
+    def test_deploy_zns_flag_asks_for_name_addresses(self):
+        d = self.project()
+        self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
+        self.deploy_state(invoice([line("m1", ADDR1, 100)]))
+        self.assertEqual(self.run_cli("deploy", d, "--minutes", "60", "--zns")[0], 0)
+        q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.srv.requests[0][1]).query)
+        self.assertEqual(q, {"minutes": ["60"], "port": ["8080"], "zns": ["1"]})
+
     def test_deploy_waits_for_invoice(self):
         d = self.project()
         self.route("POST", "/deploys", {"deploy_id": DID, "public_id": PUB}, 201)
@@ -234,6 +242,35 @@ class CliTest(unittest.TestCase):
         self.assertEqual(recipients, [(ADDR1, 70_000, DID), ("utest1cccc", 70_000, DID)])
         self.assertIn(OPID, out)
         self.assertIn(TXID, out)
+
+    def test_pay_pad_smaller_than_invoice_warns(self):
+        self.deploy_state(invoice([line("m1", ADDR1, 100_000), line("m2", ADDR2, 50_000)]))
+        code, out, err = self.run_cli("pay", DID, "--pad", "1")
+        self.assertEqual(code, 0)
+        self.assertIn("добивки нет", err)
+
+    def test_pay_pad_hides_number_of_machines(self):
+        self.deploy_state(invoice([line("m1", ADDR1, 100_000), line("m2", ADDR2, 50_000)]))
+        code, out, err = self.run_cli("pay", DID, "--pad", "4")
+        self.assertEqual(code, 0, err)
+        name, sender, recipients = self.wallet.sent[0]
+        # настоящие получатели не меняются; добивка - 1 затоши себе, без memo
+        self.assertEqual(recipients, [(ADDR1, 100_000, DID), (ADDR2, 50_000, DID),
+                                      (sender, 1, None), (sender, 1, None)])
+
+    def test_pay_pad_smaller_than_invoice_adds_nothing(self):
+        self.deploy_state(invoice([line("m1", ADDR1, 100_000), line("m2", ADDR2, 50_000)]))
+        self.run_cli("pay", DID, "--pad", "1")
+        self.assertEqual(len(self.wallet.sent[0][2]), 2)
+
+    def test_pay_pad_counts_bigger_fee(self):
+        self.deploy_state(invoice([line("m1", ADDR1, 100_000)]))
+        self.wallet.balance = 100_000 + 10_000  # хватает без добивки, не хватает с ней
+        code, out, err = self.run_cli("pay", DID, "--pad", "8")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.wallet.sent, [])
+        self.assertIn("недостаточно средств", err)
+        self.assertEqual(self.run_cli("pay", DID)[0], 0)
 
     def test_pay_above_ceiling_refused_then_allowed(self):
         self.deploy_state(invoice([line("m1", ADDR1, 1_000_001)]))

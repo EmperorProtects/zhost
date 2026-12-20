@@ -163,7 +163,7 @@ class DbTest(unittest.TestCase):
         expected = {
             "machine": ["id", "token_hash", "price_zat_hour", "base_url", "cpus", "mem_mb",
                         "gpu", "gpu_power", "wallet_account", "self_wallet", "last_seen"],
-            "deploy": ["id", "archive", "port", "created", "public_id"],
+            "deploy": ["id", "archive", "port", "created", "public_id", "zns"],
             "replica": ["deploy_id", "machine_id", "state", "host_port", "error",
                         "paid_until"],
             "invoice": ["id", "deploy_id", "minutes", "created", "expires"],

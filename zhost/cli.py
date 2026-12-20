@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-from zhost import zip321
+from zhost import net, zip321
 from zhost.wallet import MAX_ZAT, PaymentPending, Wallet, WalletError
 
 ZAT = 10 ** 8
@@ -142,12 +142,13 @@ def _dict(value, what):
 
 # --- HTTP ---------------------------------------------------------------
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+def _opener():
+    try:
+        return net.opener()  # без перенаправлений
+    except ValueError:
+        raise CliError("ZHOST_PROXY должен иметь вид socks5h://host:port") from None
+    except OSError:
+        raise CliError("не читается файл сертификата из ZHOST_CA") from None
 
 
 def _service_url():
@@ -162,8 +163,9 @@ def _request(method, path, body=None, content_type=None, timeout=TIMEOUT):
     req = urllib.request.Request(_service_url() + path, data=body, method=method)
     if content_type:
         req.add_header("Content-Type", content_type)
+    opener = _opener()
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(MAX_RESPONSE + 1)
     except urllib.error.HTTPError as e:
         try:
@@ -325,6 +327,8 @@ def cmd_deploy(args):
         raise CliError("папка не найдена")
     archive = build_archive(args.folder)
     query = urllib.parse.urlencode({"minutes": args.minutes, "port": args.port})
+    if args.zns:
+        query += "&zns=1"
     resp = _request("POST", "/deploys?" + query, archive, "application/gzip", UPLOAD_TIMEOUT)
     deploy_id = check_deploy_id(resp.get("deploy_id"))
     print("Номер деплоя: %s" % deploy_id)
@@ -391,11 +395,23 @@ def cmd_pay(args):
     try:
         wallet = make_wallet(url)
         balance = wallet.balance_zat(name)
-        if balance < total + FEE_ZAT:
+        outputs = max(len(due), args.pad)
+        # комиссия по ZIP-317: 5000 затоши за действие; действий = выходы + сдача
+        fee = max(FEE_ZAT, 5000 * (outputs + 1)) if args.pad else FEE_ZAT
+        need = total + max(0, args.pad - len(due)) + fee
+        if balance < need:
             raise CliError("недостаточно средств: нужно %s (с комиссией %d затоши), на кошельке %s" % (
-                fmt_amount(total), FEE_ZAT, fmt_amount(balance)))
+                fmt_amount(need - fee), fee, fmt_amount(balance)))
+        if 0 < args.pad < len(due):
+            _err("Внимание: получателей %d, это больше --pad %d: добивки нет, число машин"
+                 " видно по размеру транзакции." % (len(due), args.pad))
         sender = wallet.new_address(name)
         recipients = [(address, zat, deploy_id) for address, zat in due]
+        # Добивка: выходы по 1 затоши на свои новые адреса, чтобы по размеру транзакции не
+        # было видно, сколько машин оплачено. Снаружи они неотличимы от настоящих. Адрес у
+        # каждого свой: кошелёк не принимает один адрес дважды в одной транзакции.
+        recipients += [(wallet.new_address(name), 1, None)
+                       for _ in range(args.pad - len(recipients))]
         for line in inv["lines"]:
             owed = line["amount_zat"] - line["received_zat"]
             if owed > 0:
@@ -427,7 +443,8 @@ def _pending(opid):
 
 def cmd_job(args):
     archive = build_archive(args.folder)
-    resp = _request("POST", "/jobs?max_seconds=%d" % args.max_seconds, archive,
+    resp = _request("POST", "/jobs?max_seconds=%d%s" % (args.max_seconds,
+                                                         "&zns=1" if args.zns else ""), archive,
                     "application/gzip", UPLOAD_TIMEOUT)
     job_id = check_deploy_id(resp.get("job_id"))
     print("Номер задачи: %s" % job_id)
@@ -588,9 +605,13 @@ def _build_parser():
     d.add_argument("--minutes", type=_minutes, required=True)
     d.add_argument("--port", type=_port, default=8080)
     d.add_argument("--no-wait", action="store_true", help="не ждать счёта")
+    zns_help = ("платить на адреса ZNS-имён машин: получателя проверит кошелёк (Zingo), но"
+                " адрес имени один на все счета машины; без флага у каждого счёта новый адрес")
+    d.add_argument("--zns", action="store_true", help=zns_help)
     j = sub.add_parser("job", help="разовая задача на GPU")
     j.add_argument("folder")
     j.add_argument("--max-seconds", type=_max_seconds, default=120)
+    j.add_argument("--zns", action="store_true", help=zns_help)
     r = sub.add_parser("result", help="результат оплаченной задачи")
     r.add_argument("job_id")
     for name, helptext in (("pay", "оплатить текущий счёт"), ("status", "состояние деплоя"),
@@ -602,6 +623,9 @@ def _build_parser():
         if name == "pay":
             s.add_argument("--max-zat", type=_max_zat, default=DEFAULT_MAX_ZAT,
                            help="потолок суммы к оплате в затоши (по умолчанию %d)" % DEFAULT_MAX_ZAT)
+            s.add_argument("--pad", type=int, choices=range(0, MAX_LINES + 1), default=0,
+                           metavar="N", help="добить транзакцию выходами себе до N получателей,"
+                           " чтобы скрыть число машин (комиссия растёт: 5000 затоши за выход)")
     return p
 
 

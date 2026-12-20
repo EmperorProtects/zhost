@@ -48,6 +48,7 @@ import re
 import secrets
 import socket
 import sqlite3
+import ssl
 import sys
 import threading
 import time
@@ -222,8 +223,14 @@ def _verified_zns(conn):
         "SELECT machine_id, name, address FROM machine_zns WHERE status = 'verified'")}
 
 
-def _fixed_addresses(conn, machine_ids):
-    """{machine_id: адрес ZNS-имени} для машин из machine_ids с подтверждённым именем."""
+def _fixed_addresses(conn, deploy_id, machine_ids):
+    """{machine_id: адрес ZNS-имени} для машин из machine_ids с подтверждённым именем.
+
+    Пусто, если заказчик не просил адреса имён для этого деплоя (deploy.zns = 0): тогда у
+    каждой строки счёта новый адрес и счета нельзя связать по адресу."""
+    row = conn.execute("SELECT zns FROM deploy WHERE id = ?", (deploy_id,)).fetchone()
+    if row is None or not row["zns"]:
+        return {}
     zns_rows = _verified_zns(conn)
     return {m: zns_rows[m][1] for m in machine_ids if m in zns_rows}
 
@@ -418,8 +425,17 @@ def _check_archive(body):
         raise HttpError(400, "archive must be tar.gz")
 
 
+def _want_zns(req):
+    """Параметр zns=1: заказчик просит платить на адреса ZNS-имён машин."""
+    q = req.query.get("zns", "0")
+    if q not in ("0", "1"):
+        raise HttpError(400, "bad zns")
+    return int(q)
+
+
 def deploys_create(req):
     qm, qp = req.query.get("minutes"), req.query.get("port", "8080")
+    want_zns = _want_zns(req)
     if not (qm and _MINUTES.fullmatch(qm)) or not 1 <= int(qm) <= MAX_MINUTES:
         raise HttpError(400, "bad minutes")
     if not _PORT.fullmatch(qp) or not 1 <= int(qp) <= 65535:
@@ -431,8 +447,9 @@ def deploys_create(req):
         raise HttpError(400, "no machines online")
     deploy_id = _new_id()
     public_id = secrets.token_hex(16)  # адрес приложения; не выводится из номера деплоя
-    req.conn.execute("INSERT INTO deploy(id, archive, port, created, public_id)"
-                     " VALUES (?, ?, ?, ?, ?)", (deploy_id, req.body, int(qp), req.now, public_id))
+    req.conn.execute("INSERT INTO deploy(id, archive, port, created, public_id, zns)"
+                     " VALUES (?, ?, ?, ?, ?, ?)",
+                     (deploy_id, req.body, int(qp), req.now, public_id, want_zns))
     for m in machines:
         req.conn.execute("INSERT INTO replica(deploy_id, machine_id) VALUES (?, ?)",
                          (deploy_id, m["id"]))
@@ -789,7 +806,7 @@ def invoices_extend(req):
         raise HttpError(400, "no machines to invoice")
     own = _self_wallet_ids(conn)
     ids = [m for m, _ in machines if m not in own]
-    addresses = _addresses(_wallet(req), ids, _fixed_addresses(conn, ids))
+    addresses = _addresses(_wallet(req), ids, _fixed_addresses(conn, deploy_id, ids))
     conn.execute("BEGIN IMMEDIATE")
     _check_invoice_rate(conn, deploy_id, req.now)  # параллельный запрос мог успеть раньше
     machines = dict(_renewable_machines(conn, deploy_id, history=True))  # состояние могло смениться
@@ -947,6 +964,7 @@ def jobs_create(req):
     qs = req.query.get("max_seconds", "120")
     if not _MINUTES.fullmatch(qs) or not 1 <= int(qs) <= MAX_JOB_SECONDS:
         raise HttpError(400, "bad max_seconds")
+    want_zns = _want_zns(req)
     _check_archive(req.body)
     m = req.conn.execute(
         "SELECT id, price_zat_hour, gpu_power FROM machine WHERE gpu = 1 AND gpu_power >= 1"
@@ -955,8 +973,8 @@ def jobs_create(req):
     if m is None:
         raise HttpError(400, "no gpu machines online")
     job_id = _new_id()
-    req.conn.execute("INSERT INTO deploy(id, archive, created) VALUES (?, ?, ?)",
-                     (job_id, req.body, req.now))
+    req.conn.execute("INSERT INTO deploy(id, archive, created, zns) VALUES (?, ?, ?, ?)",
+                     (job_id, req.body, req.now, want_zns))
     req.conn.execute(
         "INSERT INTO job(deploy_id, machine_id, max_seconds, power, price_zat_hour, created)"
         " VALUES (?, ?, ?, ?, ?, ?)",
@@ -1047,7 +1065,7 @@ def make_job_invoices(db_path, wallet, now):
         for j in pending:
             try:
                 amount = shares.job_cost_zat(j["power"], j["seconds"], j["price_zat_hour"])
-                fixed = _fixed_addresses(conn, [j["machine_id"]])
+                fixed = _fixed_addresses(conn, j["deploy_id"], [j["machine_id"]])
                 address = None if j["self_wallet"] else (
                     fixed.get(j["machine_id"]) or wallet.new_address(j["machine_id"]))
                 with conn:
@@ -1106,7 +1124,7 @@ def make_invoices(db_path, wallet, now):
 def _invoice_one(conn, wallet, now, inv):
     machines = _renewable_machines(conn, inv["deploy_id"])
     own = _self_wallet_ids(conn)
-    fixed = _fixed_addresses(conn, [m for m, _ in machines])
+    fixed = _fixed_addresses(conn, inv["deploy_id"], [m for m, _ in machines])
     addresses = {}
     failed = False
     for m, _ in machines:
@@ -1589,7 +1607,17 @@ class Server(ThreadingHTTPServer):
         self.proxy_lock = threading.Lock()
         self.own_port = self.server_address[1]  # на себя проксировать нельзя
         self.allow_loopback = False
+        self.tls = None  # ssl.SSLContext: соединения шифруются
         self.clock = lambda: int(time.time())
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.tls is not None:
+            # рукопожатие не здесь, а при первом чтении в потоке запроса: медленный клиент
+            # не останавливает приём остальных соединений
+            sock.settimeout(REQUEST_TIMEOUT)
+            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
 
     def proxy_enter(self, deploy_id):
         with self.proxy_lock:
@@ -1631,7 +1659,7 @@ class Server(ThreadingHTTPServer):
 
 
 def make_server(db_path, host, port, wallet_url, register_secret=None, allow_loopback=False,
-                zns_urls=None):
+                zns_urls=None, tls_cert=None, tls_key=None):
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -1646,6 +1674,10 @@ def make_server(db_path, host, port, wallet_url, register_secret=None, allow_loo
         server.settings["register_secret"] = register_secret
     if zns_urls:
         server.settings["zns_urls"] = tuple(zns_urls)
+    if tls_cert:
+        server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        server.tls.load_cert_chain(tls_cert, tls_key)
     return server
 
 
@@ -1663,7 +1695,11 @@ def main(argv=None):
     p.add_argument("--zns-url", action="append",
                    help="адрес резолвера ZNS, можно несколько (или ZHOST_ZNS_URL через запятую);"
                         " по умолчанию testnet: %s" % ", ".join(zns.DEFAULT_URLS))
+    p.add_argument("--tls-cert", help="файл PEM с сертификатом: сервис отвечает по https")
+    p.add_argument("--tls-key", help="файл PEM с закрытым ключом сертификата")
     args = p.parse_args(argv)
+    if bool(args.tls_cert) != bool(args.tls_key):
+        p.error("--tls-cert and --tls-key go together")
     if not args.wallet:
         p.error("--wallet or ZHOST_WALLET is required")
     zns_urls = args.zns_url or [u.strip() for u in os.environ.get("ZHOST_ZNS_URL", "").split(",")
@@ -1679,7 +1715,8 @@ def main(argv=None):
         print("warning: replicas on loopback addresses are allowed (demo mode)",
               file=sys.stderr, flush=True)
     server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None,
-                         args.allow_loopback_replicas, zns_urls=zns_urls)
+                         args.allow_loopback_replicas, zns_urls=zns_urls,
+                         tls_cert=args.tls_cert, tls_key=args.tls_key)
     threading.Thread(target=_background,
                      args=(args.db, Wallet(args.wallet), server.clock, server.own_port,
                            args.allow_loopback_replicas), daemon=True).start()

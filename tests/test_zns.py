@@ -444,8 +444,8 @@ class TestInvoices(ServiceBase):
         self.mid, self.token = reg["machine_id"], reg["token"]
         self.label = {self.zmid: "kzgpu.zcash", self.mid: None}
 
-    def deploy(self):
-        status, data = self.call("POST", "/deploys?minutes=60", raw=GZ)
+    def deploy(self, zns="&zns=1"):
+        status, data = self.call("POST", "/deploys?minutes=60" + zns, raw=GZ)
         self.assertEqual(status, 201, data)
         did = data["deploy_id"]
         for tok in (self.ztoken, self.token):
@@ -494,6 +494,22 @@ class TestInvoices(ServiceBase):
         self.assertNotEqual(ext[self.mid]["address"], lines[self.mid]["address"])
         self.assertEqual(self.invoice(did), data["invoice"])
 
+    def test_without_customer_request_every_invoice_gets_fresh_addresses(self):
+        # принцип I: адрес имени повторялся бы из счёта в счёт, поэтому он только по просьбе
+        self.verify()
+        did = self.deploy(zns="")
+        service.make_invoices(self.db_path, self.wallet, int(time.time()) - 60)
+        first = self.invoice(did)
+        status, data = self.call("POST", "/deploys/%s/invoices" % did, {"minutes": 30})
+        self.assertEqual(status, 201, data)
+        seen = [l["address"] for inv in (first, data["invoice"]) for l in inv["lines"]]
+        self.assertEqual(len(set(seen)), 4)
+        self.assertNotIn(ZADDR, seen)
+        for inv in (first, data["invoice"]):
+            self.assertFalse(any("zns_name" in l for l in inv["lines"]))
+            self.assertNotIn("label", inv["zip321_uri"])
+        self.assertEqual(self.call("POST", "/deploys?minutes=60&zns=yes", raw=GZ)[0], 400)
+
     def test_uri_only_for_unpaid_and_not_expired(self):
         self.verify()
         did = self.deploy()
@@ -530,7 +546,7 @@ class TestInvoices(ServiceBase):
         self.verify()
         self.sql("UPDATE machine SET gpu = 1, gpu_power = 1 WHERE id = ?", (self.zmid,))
         self.call("GET", "/agent/gpu-jobs", token=self.ztoken)
-        status, data = self.call("POST", "/jobs?max_seconds=10", raw=GZ)
+        status, data = self.call("POST", "/jobs?max_seconds=10&zns=1", raw=GZ)
         self.assertEqual(status, 201, data)
         job = data["job_id"]
         self.call("POST", "/agent/gpu-jobs/" + job, {"state": "done", "seconds": 5, "output": "ok"},
@@ -538,6 +554,14 @@ class TestInvoices(ServiceBase):
         service.make_job_invoices(self.db_path, self.wallet, int(time.time()))
         inv = self.call("GET", "/jobs/" + job)[1]["invoice"]
         self.assertEqual(inv["lines"][0]["address"], ZADDR)
+        # без просьбы заказчика задача получает новый адрес
+        other = self.call("POST", "/jobs?max_seconds=10", raw=GZ)[1]["job_id"]
+        self.call("POST", "/agent/gpu-jobs/" + other, {"state": "done", "seconds": 5,
+                                                       "output": "ok"}, self.ztoken)
+        service.make_job_invoices(self.db_path, self.wallet, int(time.time()))
+        plain = self.call("GET", "/jobs/" + other)[1]["invoice"]
+        self.assertNotEqual(plain["lines"][0]["address"], ZADDR)
+        self.assertNotIn("label", plain["zip321_uri"])
         self.assertIn("label=kzgpu.zcash", inv["zip321_uri"])
         self.assertIn("memo=" + b64(job), inv["zip321_uri"])
 

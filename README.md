@@ -1,0 +1,430 @@
+# zhost: app hosting paid privately in ZEC
+
+Submission for Zcash Build Weekend (Kazakhstan), track "Payments, Finance & Commerce".
+
+A customer uploads a folder with a `Dockerfile`. Machines owned by other people build
+and run it. The customer pays the machine owners directly, in one shielded Zcash
+transaction with several recipients. The coordinating service never holds money: it
+only checks, through viewing keys, that each owner was paid.
+
+Status: the full flow below was run on Zcash **testnet** with real Docker on **one
+Linux machine**. See [Limitations](#limitations) for what was not run.
+
+## Team
+
+- One participant. GitHub: [EmperorProtects](https://github.com/EmperorProtects).
+- AI assistant: Claude (Anthropic), used through Claude Code. See
+  [Prior Work and AI Use](#prior-work-and-ai-use).
+
+## Project Description
+
+### The problem
+
+Renting a server normally means an account, an email address and a card payment that
+ties the customer to the deployment. Paying with a transparent cryptocurrency removes
+the card but publishes who paid whom and how much.
+
+### What zhost does
+
+There are three programs, all in Python with the standard library only (no pip
+packages), SQLite for storage, and Docker driven through the `docker` command.
+
+| Part | Command | Who runs it | What it does |
+|---|---|---|---|
+| Service (coordinator) | `python3 -m zhost.service` | the operator | Keeps the list of machines, stores uploaded apps, issues invoices, watches for payments, checks that apps respond |
+| Agent | `python3 -m zhost.agent` | each machine owner | Polls the service, builds the app image, runs the container while it is paid for, stops it when the paid time ends |
+| Client | `python3 -m zhost.cli` | the customer | `deploy`, `pay`, `status`, `extend`, `report` |
+
+### Flow
+
+```
+customer (cli)            service                  agent (owner's machine)
+      |                      |                              |
+      | deploy folder -----> | stores archive               |
+      |                      | <------- polls every 5 s --- |
+      |                      | ---- archive --------------> | docker build
+      |                      | <------- "ready" ----------- |
+      | <--- invoice ------- | one fresh shielded address per machine
+      |
+      | pay: ONE shielded transaction, one output per machine,
+      |      memo = deploy id      (goes to the owners, not to the service)
+      |
+      |                      | sees the outputs through the owners' viewing keys,
+      |                      | sets paid_until per machine
+      |                      | <------- polls -------------- |
+      |                      | ---- paid_until ------------> | docker run
+      | status / report ---> | checks the app every 10 s     | stops the container at
+      |                      |                               | paid_until by its own clock
+```
+
+1. The owner registers a machine: price in zatoshi per hour, the address where apps
+   on this machine are reachable, and a viewing key (UFVK) of a wallet made for this
+   purpose.
+2. `deploy` packs the folder into a tar.gz (up to 20 MB) and uploads it. Every machine
+   that polled within the last 30 seconds gets a copy to build.
+3. When the builds finish, the service issues an invoice: one line per machine, each
+   with a new address and the amount `price * minutes / 60`, rounded up.
+4. `pay` sends one transaction to all lines. The memo of every output is the deploy id.
+5. The service credits an output when the address matches an invoice line and the memo
+   matches the deploy id. Each output is counted once, keyed by (txid, output index).
+6. The agent starts the container and stops it when the paid time is over, even if the
+   service is down. `extend` produces a new invoice; paying it starts a stopped app
+   again.
+7. `report` shows, per machine, how long the app answered checks and the share earned
+   (`available seconds * price / 3600`). A machine with no successful check in the
+   previous period is left out of the next invoice.
+
+### Measurements from the live run (testnet, one machine, 2026-12-19/20)
+
+| Step | Observed |
+|---|---|
+| Invoice appears after `deploy` (image build) | about 40 s |
+| `pay` sends the transaction | 3-4 s |
+| App running after payment (seen with 0 confirmations) | 13-16 s |
+| Agent stops the container after the paid time, service switched off | about 4 s |
+| Paying an `extend` invoice for a stopped deploy | the app starts again |
+| Report after 80 s of running at 60000 zatoshi/hour | 80 s available, share 1333 zatoshi |
+
+## Zcash Integration
+
+### What is used
+
+- **Shielded payments only.** Invoice addresses come from the wallet and are rejected
+  unless they start with `u` or `z`; the client also refuses to pay to anything else.
+  Transparent addresses are not used anywhere.
+- **One transaction, several recipients.** The client calls `z_sendmany` once with one
+  output per machine. Fee observed for two outputs: 10000 zatoshi.
+- **Viewing keys (UFVK).** At registration the service adds a watch-only wallet for the
+  owner's key. It can see incoming payments and produce new addresses, but it cannot
+  spend. The service wallet has no spending keys of any machine or customer.
+- **A new address per invoice line**, so two invoices cannot be linked by address.
+- **Encrypted memo** carries the deploy id (32 hex characters) and nothing else. It is
+  how a payment is tied to a deployment.
+- **No custom cryptography.** All Zcash work goes through a ready-made wallet. This
+  project makes no zero-knowledge claims about hosting or computation; the only proofs
+  involved are the ones inside Zcash shielded transactions.
+
+### Wallet
+
+- `zecd` v0.12.0-rc2 (<https://github.com/valargroup/zecd>), JSON-RPC interface.
+  **Testnet only**; there was no mainnet run.
+- The first choice was `zkool_graphql`. Its prebuilt binary did not start on the
+  development machine (the CPU has no AVX), so `zecd` was used instead.
+- One `zecd` process holds at most one spending wallet. The customer and the service
+  therefore need two separate `zecd` processes. The service's process needs
+  `[fleet] enabled = true` in its config so that watch-only wallets can be added while
+  it runs (`zecd` marks this option as experimental).
+- Amounts are kept as integer zatoshi in the code; ZEC decimals from the wallet are
+  converted without floating point.
+
+### Who sees what
+
+| Party | Sees | Does not see |
+|---|---|---|
+| Blockchain observer | That a shielded transaction exists | Sender, recipients, amounts, memo |
+| Service operator | Amounts and memos of payments coming into machine wallets (through the viewing keys; a viewing key shows everything about that wallet, which is why it must be a dedicated one); the uploaded app archive; machine addresses and prices; the deploy id | The customer's identity (there is no account); the customer's wallet or balance. IP addresses are **not written** to logs or the database, but see the note below |
+| Machine owner | Their own incoming payment and its memo; the app archive (full source); the app's traffic; IP addresses of people who visit the app | The customer's identity; payments to other machines |
+| Customer | Addresses (URLs) of the machines running the app; the per-line payment addresses; machine prices | Owners' identities; owners' wallets beyond the invoice address |
+
+Known leaks, stated plainly:
+
+- **IP address.** The customer's IP is visible to the service at the TCP level. The
+  service does not record it (the HTTP server's access log is switched off, proxy
+  headers are not read), but Tor or a VPN is not built in. An operator who wanted to
+  log addresses could do so outside this code.
+- **Code is not hidden.** The service stores the archive and every machine owner
+  receives it.
+- **The app and machine addresses are public** to anyone who knows them.
+- **Prepayment risk.** A machine can take payment for a period and not do the work.
+  The customer's loss is limited to one period; the next invoice excludes a machine
+  that never answered checks.
+- **The deploy id is the only credential.** Anyone who learns it can see the status
+  and request invoices for that deploy.
+
+What is stored: the database has no viewing keys and no agent tokens (only a SHA-256
+hash of each token), no accounts, no IP addresses. The agent keeps its token in its
+state file (`var/agent.json`, owner-only permissions).
+
+## Installation
+
+Requirements:
+
+- Python 3.11 or newer with the built-in `sqlite3` module. No packages to install.
+  Development and all test runs used Python 3.14; the code has **not** been run under
+  3.11.
+- Docker on every machine that runs an agent, usable without `sudo` by the agent's user.
+- The `zecd` binary (v0.12.0-rc2) from <https://github.com/valargroup/zecd/releases>.
+
+```
+git clone <this repository>
+cd zcash_hack
+```
+
+Everything the programs write (database, agent state, wallets) goes under `var/`,
+which is ignored by git. Never commit that directory.
+
+## Running
+
+The steps below put the service, one agent and the client on a single Linux machine,
+which is the configuration that was actually run.
+
+### 1. Wallets
+
+Three wallets are needed: the customer's (spends), the machine owner's (receives; only
+its viewing key is used here) and the service's (watch-only, filled automatically).
+
+The `zecd` subcommands below are the ones recorded during the wallet check in
+`specs/001-private-zec-hosting/research.md`. Check `zecd <command> --help` for anything
+not shown.
+
+```
+# Current height; use the "birthday for new" value as H below
+zecd chain-info --testnet --server zecrocks
+
+# Customer wallet and owner wallet (separate data directories).
+# init may print a seed phrase: send the output to a private file, do not show it.
+umask 077
+zecd init --datadir var/zecd       --wallet customer --testnet --server zecrocks --birthday H > var/customer-init.txt
+zecd init --datadir var/zecd-owner --wallet owner    --testnet --server zecrocks --birthday H > var/owner-init.txt
+
+# The owner's viewing key, into a file (it starts with "uviewtest")
+zecd export-ufvk --datadir var/zecd-owner --wallet owner --testnet > var/owner.ufvk
+```
+
+Start two daemons with `zecd run`: one on the customer's data directory, one on an
+empty data directory for the service. From the wallet check:
+
+- wallets are listed in `zecd.toml` as `[wallets.<name>]` sections with `dir`;
+- give the two daemons different `--rpcport` values (the test run used 18232 for the
+  customer and 18242 for the service);
+- in the service daemon's `zecd.toml` set `[fleet] enabled = true`, and
+  `[health] enabled = false` on the second daemon (otherwise both try to take port 9233);
+- login and password for the RPC are in the `.cookie` file of each data directory.
+
+The configs and commands used in the test run (paths relative to the repository root):
+
+```
+# var/zecd/zecd.toml - customer daemon (one spending wallet)
+network = "test"
+datadir = "var/zecd"
+default_wallet = "customer"
+[wallets.customer]
+dir = "var/zecd/customer"
+[backend]
+server = "zecrocks"
+[health]
+enabled = false
+
+# var/zecd-svc/zecd.toml - service daemon (watch-only wallets only)
+network = "test"
+datadir = "var/zecd-svc"
+[backend]
+server = "zecrocks"
+[health]
+enabled = false
+[fleet]
+enabled = true
+```
+
+```
+zecd run --conf var/zecd/zecd.toml     --rpcport 18232
+zecd run --conf var/zecd-svc/zecd.toml --rpcport 18242
+```
+
+In the test run the service daemon's config also listed two watch-only wallets created
+with `zecd init --ufvk` and a `default_wallet`; a fleet-only config as shown above was
+not run separately.
+
+Test coins for the customer: ask the customer daemon for an address and claim from the
+faucet (0.125 TAZ per IP per day). `fauzec.com` is a second faucet.
+
+```
+curl -s -u "$(cat var/zecd/.cookie)" \
+  -d '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":[]}' \
+  http://127.0.0.1:18232/wallet/customer
+
+curl -s -X POST https://faucet.testnet.valargroup.dev/api/claim \
+  -H 'Content-Type: application/json' -d '{"address":"<address from above>"}'
+```
+
+Received coins can be spent after 10 confirmations (about 3 minutes on testnet).
+
+### 2. Service
+
+```
+export ZHOST_WALLET="http://$(cat var/zecd-svc/.cookie)@127.0.0.1:18242"
+export ZHOST_REGISTER_SECRET="<a long random string>"
+python3 -m zhost.service --db var/zhost.db --host 127.0.0.1 --port 8080
+```
+
+`ZHOST_WALLET` has the form `http://login:password@host:port` (the example assumes
+`.cookie` holds `login:password` on one line). Flags: `--db` (default `var/zhost.db`),
+`--host` (default `127.0.0.1`; use the LAN address for agents on other machines),
+`--port` (default 8080), `--wallet`, `--register-secret`. Without a registration secret
+the service prints a warning and anyone who can reach it can register a machine.
+
+### 3. Agent (machine owner)
+
+```
+export ZHOST_SERVICE=http://127.0.0.1:8080
+export ZHOST_REGISTER_SECRET="<the same string>"
+python3 -m zhost.agent register --price-zat-hour 60000 \
+    --base-url http://127.0.0.1 --viewing-key-file var/owner.ufvk
+python3 -m zhost.agent run
+```
+
+`--base-url` is the address (scheme and host, no port) where apps on this machine are
+reachable by the service and by visitors; the agent picks a free port for each app.
+Other `register` flags: `--cpus`, `--mem-mb`, `--gpu`, `--gpu-power N`, `--state`
+(default `var/agent.json`, also accepted by `run`).
+
+Wait 30-60 seconds after registering before the first deploy: a new watch-only wallet
+does not hand out addresses immediately. The service retries by itself, so the only
+effect of deploying early is a later invoice.
+
+### 4. Client (customer)
+
+```
+export ZHOST_SERVICE=http://127.0.0.1:8080
+export ZHOST_WALLET="http://$(cat var/zecd/.cookie)@127.0.0.1:18232"
+export ZHOST_WALLET_NAME=customer        # default: customer
+
+python3 -m zhost.cli deploy ./example --minutes 3     # prints the deploy id and the invoice
+python3 -m zhost.cli pay <deploy_id>                  # prints the transaction id
+python3 -m zhost.cli status <deploy_id>               # per machine: URL, state, paid until
+python3 -m zhost.cli extend <deploy_id> --minutes 3   # new invoice; then pay again
+python3 -m zhost.cli report <deploy_id>               # available time and share per machine
+```
+
+- `deploy` takes `--port` (the port the app listens on inside the container, default
+  8080) and `--no-wait` (do not wait for the invoice). Files that look like secrets
+  (`.env`, `*.key`, `*.pem`, `.cookie` and similar) and the directories `.git`, `var`,
+  `__pycache__`, `node_modules` are left out of the archive.
+- `pay` refuses to send more than `--max-zat` zatoshi in total (default 1000000, which
+  is 0.01 ZEC) and refuses invoices with more than 16 lines. If the outcome of a
+  payment is unknown it says so and must not be re-run blindly.
+- `example/` is a static page served by `python -m http.server` on port 8080.
+- Open the URL from `status` in a browser once the state is `running`.
+- Client messages are currently printed in Russian.
+
+### How an app is run
+
+The agent passes `docker` its arguments as a list, never through a shell, and never
+unpacks the archive on disk (it is piped to `docker build`).
+
+- Run: `--memory 256m --memory-swap 256m --cpus 0.5 --pids-limit 64 --cap-drop ALL
+  --security-opt no-new-privileges --read-only --tmpfs /tmp --log-driver none
+  --restart no`, one published port.
+- Build: time limit 300 s, and the flags `--memory 512m --memory-swap 512m
+  --cpu-period 100000 --cpu-quota 100000`. Whether Docker enforces these build flags
+  depends on the builder in use; this was not checked separately.
+- Because the root filesystem is read-only, an app can write only to `/tmp`.
+
+## Testing
+
+```
+python3 -m compileall -q zhost tests
+python3 -m unittest discover -s tests
+```
+
+About 400 unit tests; all pass on Python 3.14 on Linux. They need neither Docker nor a
+wallet: Docker and the wallet daemon are replaced by stand-ins. They cover amount and
+share arithmetic, the database schema, HTTP handling and limits, payment matching
+(memo, duplicates, under- and overpayment), the agent's start/stop decisions and
+container arguments, the client, and the wallet client's parsing.
+
+There are no automated end-to-end tests. The end-to-end checks are the manual scenarios
+in `specs/001-private-zec-hosting/quickstart.md`.
+
+## Limitations
+
+Scope of what was verified:
+
+- **Testnet only.** No mainnet run. `zecd` supports testnet only.
+- **One Linux machine.** Service, agent, client and both wallet daemons ran on the
+  same host. `TODO(owner): confirm two-machine / Windows run`
+- Not run under Python 3.11 (developed on 3.14).
+
+Security and trust:
+
+- **Plain HTTP, no TLS** between client, service and agent. An active attacker on the
+  network path can replace the invoice with their own addresses. The client's only
+  defence is the payment ceiling `--max-zat`.
+- **Machine registration is protected only by one shared secret**, and is open if the
+  secret is not set.
+- **The machine owner sees the app's code** and its traffic.
+- **Outbound network access from containers is not blocked.** Builds also run the
+  customer's Dockerfile on the owner's machine, inside Docker.
+- **The service connects to whatever address the owner registered** (availability
+  checks), so an owner can make the service send GET requests to an address of their
+  choice.
+- **Do not put a proxy with an access log in front of the service**: it would record
+  the IP addresses the service itself avoids recording.
+- **No quotas on deploys.** Anyone who can reach the service can upload archives.
+- Availability is judged by the service alone (any HTTP answer below 500 counts), from
+  one vantage point.
+
+Payments:
+
+- **Payments are credited with 0 confirmations.** A transaction that is later dropped
+  would still have started the app. This risk was accepted for speed; the exposure is
+  one paid period.
+- **The price is the machine's current price**; it is not snapshotted in the invoice.
+- **No refunds.** Overpayment extends the paid time. An underpaid line gives no time
+  until the full amount has arrived. A payment with the wrong memo is not credited.
+- **After paying, the customer's change is unavailable for about 3 minutes**
+  (10 confirmations), so a second payment right after the first has to wait.
+- **One viewing key cannot be registered twice.** There is no command to change a
+  machine's price or remove a machine.
+- **A newly registered machine hands out addresses only after 30-60 s.**
+- Availability time is counted as the number of successful checks times 10 s, so it is
+  accurate to about 10 s.
+
+Other:
+
+- The agent declares CPU, memory and GPU at registration, but these values are not
+  used for placement: every online machine gets every deploy.
+
+### Stage 4 features (added last, less tested)
+
+- **Single address.** `GET /app/<deploy_id>` on the service redirects (302) to a copy
+  that is running and passed its last availability check; 503 if there is none.
+  `status` prints this address. Covered by unit tests only; not exercised in a live run
+  with a running copy.
+- **One GPU compute job, paid after the fact.** `python3 -m zhost.cli job <folder>
+  [--max-seconds N]` sends a folder with a Dockerfile to the cheapest online machine
+  that declared a GPU. The agent builds it, runs it to completion (`--gpus all`,
+  no network, at most 300 s) and reports the run time. The service then issues an
+  invoice for `power x seconds x price / 3600` (rounded up); `pay <job_id>` pays it and
+  `result <job_id>` prints the output, which the service releases only after the
+  invoice is paid in full. `power` is the machine's video memory in GB, read from
+  `nvidia-smi` at registration (or set with `--gpu-power`).
+  - Verified live on testnet without a GPU (debug variable `ZHOST_NO_GPU_FLAG=1`
+    drops `--gpus all`): job ran 5 s on a machine with power 2 at 60000 zatoshi/hour,
+    invoice 167 zatoshi, result hidden before payment and shown 6 s after it.
+  - **Not verified:** `--gpus all` on a real video card and `nvidia-smi` detection.
+    `TODO(owner): confirm GPU run on the Windows machine`
+  - The owner runs the job before being paid; a customer who never pays gets no output
+    but the owner's compute time is lost. A job that exits non-zero is not billed.
+    There is no service-side timeout for a job whose machine went offline.
+
+After the hackathon: TLS and custom domains, access over Tor, escrow, hiding code from
+the machine, closing outbound network access, quotas.
+
+## Prior Work and AI Use
+
+- **Prior work:** none. There was no code before the event; the whole project was
+  written during the hackathon.
+- **AI use:** the code, the tests and the documentation (including this file) were
+  written by an AI assistant, Claude (Anthropic) in Claude Code, directed by the
+  participant. Product decisions and verification on the running system were the
+  participant's.
+- **Process:** Spec Kit (specification, then plan, then tasks; see
+  `specs/001-private-zec-hosting/` and `.specify/memory/constitution.md`). Reviews and
+  security checks of each change were done by separate AI agents.
+- **Third-party software:** `zecd` (wallet) and Docker are used as external programs;
+  no third-party code is included in this repository.
+
+## License
+
+Not yet chosen. There is no `LICENSE` file in the repository.

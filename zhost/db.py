@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS machine (
     cpus INTEGER NOT NULL CHECK(typeof(cpus) = 'integer'),
     mem_mb INTEGER NOT NULL CHECK(typeof(mem_mb) = 'integer'),
     gpu INTEGER NOT NULL DEFAULT 0 CHECK(typeof(gpu) = 'integer'),
+    gpu_power INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(gpu_power) = 'integer' AND gpu_power BETWEEN 0 AND 1024),
     wallet_account INTEGER NOT NULL CHECK(typeof(wallet_account) = 'integer'),
     last_seen INTEGER NOT NULL DEFAULT 0 CHECK(typeof(last_seen) = 'integer')
 );
@@ -64,6 +66,21 @@ CREATE TABLE IF NOT EXISTS invoice_line (
         CHECK(typeof(received_zat) = 'integer' AND received_zat BETWEEN 0 AND 2100000000000000),
     PRIMARY KEY (invoice_id, machine_id)
 );
+CREATE TABLE IF NOT EXISTS job (
+    deploy_id TEXT NOT NULL PRIMARY KEY REFERENCES deploy(id),
+    machine_id TEXT NOT NULL REFERENCES machine(id),
+    state TEXT NOT NULL DEFAULT 'queued'
+        CHECK(state IN ('queued', 'running', 'done', 'failed')),
+    max_seconds INTEGER NOT NULL
+        CHECK(typeof(max_seconds) = 'integer' AND max_seconds BETWEEN 1 AND 300),
+    seconds INTEGER CHECK(seconds IS NULL OR (typeof(seconds) = 'integer' AND seconds >= 1)),
+    power INTEGER NOT NULL CHECK(typeof(power) = 'integer' AND power BETWEEN 1 AND 1024),
+    price_zat_hour INTEGER NOT NULL
+        CHECK(typeof(price_zat_hour) = 'integer' AND price_zat_hour BETWEEN 1 AND 2100000000000000),
+    output TEXT CHECK(output IS NULL OR (length(CAST(output AS BLOB)) <= 65536
+              AND instr(CAST(output AS BLOB), x'00') = 0)),
+    created INTEGER NOT NULL CHECK(typeof(created) = 'integer')
+);
 CREATE TABLE IF NOT EXISTS payment (
     txid TEXT NOT NULL,
     output_index INTEGER NOT NULL CHECK(typeof(output_index) = 'integer'),
@@ -90,4 +107,7 @@ def connect(path):
     conn.execute("PRAGMA foreign_keys = ON")
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
+    if not any(r["name"] == "gpu_power" for r in conn.execute("PRAGMA table_info(machine)")):
+        conn.close()
+        raise RuntimeError("база старой схемы (нет machine.gpu_power): создайте её заново")
     return conn

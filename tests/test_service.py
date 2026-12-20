@@ -15,6 +15,7 @@ import unittest
 from unittest import mock
 
 from zhost import db, service
+from zhost.wallet import WalletError
 
 ID = "0123456789abcdef" * 2
 
@@ -41,6 +42,11 @@ ALL_PATHS = [
     ("GET", "/agent/jobs", True),
     ("GET", f"/agent/deploys/{ID}/archive", True),
     ("POST", f"/agent/replicas/{ID}", True),
+    ("GET", f"/app/{ID}", False),
+    ("POST", "/jobs", False),
+    ("GET", f"/jobs/{ID}", False),
+    ("GET", "/agent/gpu-jobs", True),
+    ("POST", f"/agent/gpu-jobs/{ID}", True),
 ]
 
 
@@ -108,16 +114,15 @@ class TestRouting(ServiceTest):
     def test_table_has_all_contract_paths(self):
         self.assertEqual(len(service.ROUTES), len(ALL_PATHS))
 
-    def test_every_path_is_501_stub(self):
-        self.insert_machine()
-        for method, path, auth in ALL_PATHS:
-            with self.subTest(method=method, path=path):
-                headers = {"Authorization": f"Bearer {TOKEN}"} if auth else {}
-                body = b"{}" if method == "POST" else None
-                status, ctype, data, _ = self.request(method, path, body, headers)
-                self.assertEqual(status, 501)
-                self.assertEqual(ctype, "application/json")
-                self.assertEqual(json.loads(data), {"error": "not implemented"})
+    def test_no_stubs_left(self):
+        status, _, data, _ = self.request("GET", f"/deploys/{ID}/report")
+        self.assertEqual(status, 404)
+        for method, path, _ in ALL_PATHS:
+            if path == "/machines" and method == "GET":
+                continue
+            with self.subTest(method=method, path=path):  # без токена и тела: 4xx, не 501/500
+                status, _, _, _ = self.request(method, path, b"{}" if method == "POST" else None)
+                self.assertIn(status, (400, 401, 404))
 
     def test_unknown_path_404(self):
         for path in ["/", "/nope", "/machines/", "/deploys/", "/agent"]:
@@ -173,7 +178,7 @@ class TestBody(ServiceTest):
         self.assertEqual(status, 400)
         body = b"x" * (service.SMALL_BODY + 1)  # для /deploys это ещё допустимо
         status, _, _, _ = self.request("POST", "/deploys", body)
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 400)
 
     def test_missing_or_bad_content_length(self):
         status, _ = self.raw_post("/machines", {})
@@ -373,7 +378,7 @@ class TestEdgeCases(ServiceTest):
 
     def assert_alive(self):
         status, _, data, _ = self.request("GET", "/machines")
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 200)
 
     # --- пути ---
     def test_path_variants(self):
@@ -396,7 +401,7 @@ class TestEdgeCases(ServiceTest):
     def test_double_slash_prefix_is_safe(self):
         # Python 3.11.x+/3.14 сворачивают ведущие // в /, старые дают 404; 500 быть не должно.
         status, _, _, _ = self.request("GET", "//machines")
-        self.assertIn(status, (404, 501))
+        self.assertIn(status, (404, 200))
         status, _, _, _ = self.request("GET", "//evil.example/machines")
         self.assertEqual(status, 404)
 
@@ -405,7 +410,7 @@ class TestEdgeCases(ServiceTest):
                      f"/deploys/{ID}?%00=%ff"]:
             with self.subTest(path=path):
                 status, _, _, _ = self.request("GET", path)
-                self.assertEqual(status, 501)
+                self.assertEqual(status, 404 if '/deploys/' in path else 200)
 
     def test_query_param_in_path_does_not_hide_bad_id(self):
         status, _, _, _ = self.request("GET", f"/deploys/{ID.upper()}?x=1")
@@ -439,7 +444,7 @@ class TestEdgeCases(ServiceTest):
     # --- тело ---
     def test_post_content_length_zero(self):
         status, _ = self.raw_post("/machines", {"Content-Length": "0"})
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 400)
         got = []
 
         def h(req):
@@ -462,20 +467,21 @@ class TestEdgeCases(ServiceTest):
         status, _, _, _ = self.request(
             "POST", "/deploys", stream(service.DEPLOY_BODY),
             {"Content-Length": str(service.DEPLOY_BODY)})
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 400)
 
     def test_deploy_limits_values(self):
         self.assertEqual(service.SMALL_BODY, 64 * 1024)
         self.assertEqual(service.DEPLOY_BODY, 20 * 1024 * 1024)
         limits = {(r.method, r.pattern.pattern): r.max_body for r in service.ROUTES}
         for (m, pat), mb in limits.items():
-            self.assertEqual(mb, service.DEPLOY_BODY if (m, pat) == ("POST", "/deploys")
-                             else service.SMALL_BODY)
+            self.assertEqual(mb, {("POST", "/deploys"): service.DEPLOY_BODY, ("POST", "/jobs"): service.DEPLOY_BODY}.get(
+                                 (m, pat), service.REPORT_BODY if m == "POST" and "gpu-jobs" in pat
+                                 else service.SMALL_BODY))
 
     def test_413_for_every_post_path(self):
         self.insert_machine()
         for method, path, auth in ALL_PATHS:
-            if method != "POST" or path == "/deploys":
+            if method != "POST" or path in ("/deploys", "/jobs") or "gpu-jobs" in path:
                 continue
             with self.subTest(path=path):
                 h = {"Content-Length": str(service.SMALL_BODY + 1)}
@@ -522,7 +528,7 @@ class TestEdgeCases(ServiceTest):
     def test_get_with_body_ignored(self):
         status, _, body = self.raw(
             b"GET /machines HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n")
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 200)
 
     def test_server_alive_after_413_and_garbage(self):
         self.raw_post("/machines", {"Content-Length": str(service.SMALL_BODY + 1)})
@@ -563,7 +569,7 @@ class TestEdgeCases(ServiceTest):
         self.insert_machine()
         status, _, body = self.raw(
             f"GET /agent/jobs HTTP/1.1\r\nHost: x\r\nauthorization: Bearer {TOKEN}\r\n\r\n".encode())
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 200)
 
     def test_auth_checked_before_body_and_on_unknown_machine_table(self):
         # пустая таблица машин: любой токен -> 401, а не 500
@@ -574,7 +580,7 @@ class TestEdgeCases(ServiceTest):
 
     def test_customer_paths_ignore_token(self):
         status, _, _, _ = self.request("GET", "/machines", headers={"Authorization": "garbage"})
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 200)
 
     def test_each_machine_gets_own_record(self):
         t2 = "second-token_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
@@ -773,7 +779,7 @@ class TestEdgeCases(ServiceTest):
 class TestHardening(ServiceTest):
     def assert_alive(self):
         status, _, _, _ = self.request("GET", "/machines")
-        self.assertEqual(status, 501)
+        self.assertEqual(status, 200)
 
     def test_parallel_writers_are_serialized(self):
         def h(req):
@@ -896,7 +902,7 @@ class TestHardening(ServiceTest):
 
     def test_request_deadline_closes_slow_body(self):
         self.patched(service.route("POST", r"/t", lambda req: (200, {})),
-                     service.route("GET", r"/machines", lambda req: (501, {})))
+                     service.route("GET", r"/machines", lambda req: (200, [])))
         with mock.patch.object(service, "REQUEST_DEADLINE", 1):
             s = socket.create_connection(("127.0.0.1", self.port), timeout=10)
             try:
@@ -1031,7 +1037,7 @@ class TestCommandLine(unittest.TestCase):
                 self.assertIsNotNone(m, line)
                 c = http.client.HTTPConnection("127.0.0.1", int(m.group(1)), timeout=10)
                 c.request("GET", "/machines")
-                self.assertEqual(c.getresponse().status, 501)
+                self.assertEqual(c.getresponse().status, 200)
                 c.close()
                 self.assertEqual(os.stat(os.path.dirname(dbfile)).st_mode & 0o777, 0o700)
             finally:
@@ -1077,6 +1083,486 @@ class TestCommandLine(unittest.TestCase):
                 self.assertTrue(os.path.exists(os.path.join(tmp, "only.db")))
             finally:
                 os.chdir(cwd)
+
+
+class FakeWallet:
+    def __init__(self):
+        self.created = []
+        self.n = 0
+        self.fail = False
+
+    def create_watch_account(self, name, viewing_key):
+        if self.fail:
+            raise WalletError("secret viewing key text")
+        self.created.append((name, viewing_key))
+
+    def new_address(self, name):
+        if self.fail:
+            raise WalletError("secret")
+        self.n += 1
+        return f"u1addr{self.n}"
+
+
+GZ = b"\x1f\x8b" + b"archive"
+REG = {"price_zat_hour": 3600, "base_url": "http://10.0.0.1", "cpus": 2, "mem_mb": 512,
+       "gpu": False, "viewing_key": "uview-secret"}
+
+
+class TestHandlers(ServiceTest):
+    def setUp(self):
+        super().setUp()
+        self.wallet = FakeWallet()
+        self.server.settings["wallet"] = self.wallet
+
+    def call(self, method, path, data=None, token=None, raw=None):
+        h = {"Authorization": f"Bearer {token}"} if token else {}
+        body = raw if raw is not None else (None if data is None else json.dumps(data).encode())
+        status, ctype, payload, _ = self.request(method, path, body, h)
+        if ctype == "application/json":
+            payload = json.loads(payload)
+        return status, payload
+
+    def register(self, **over):
+        status, data = self.call("POST", "/machines", {**REG, **over})
+        self.assertEqual(status, 201, data)
+        return data["machine_id"], data["token"]
+
+    def seen(self, machine_id, token):
+        self.assertEqual(self.call("GET", "/agent/jobs", token=token)[0], 200)
+
+    def deploy(self, minutes=60):
+        status, data = self.call("POST", f"/deploys?minutes={minutes}", raw=GZ)
+        self.assertEqual(status, 201, data)
+        return data["deploy_id"]
+
+    def set_replica(self, token, deploy_id, state, **extra):
+        return self.call("POST", f"/agent/replicas/{deploy_id}", {"state": state, **extra}, token)
+
+    def test_register_and_list(self):
+        mid, token = self.register()
+        self.assertEqual(self.wallet.created, [(mid, "uview-secret")])
+        self.assertEqual(len(mid), 32)
+        conn = db.connect(self.db_path)
+        dump = repr([tuple(r) for r in conn.execute("SELECT * FROM machine")])
+        conn.close()
+        self.assertNotIn("uview-secret", dump)
+        self.assertNotIn(token, dump)
+        status, listed = self.call("GET", "/machines")
+        self.assertEqual(listed, [{"id": mid, "price_zat_hour": 3600, "cpus": 2, "mem_mb": 512,
+                                   "gpu": 0, "gpu_power": 0, "online": False}])
+        self.seen(mid, token)  # токен работает и отмечает машину в сети
+        self.assertTrue(self.call("GET", "/machines")[1][0]["online"])
+
+    def test_register_price_ceiling(self):
+        self.register(price_zat_hour=service.MAX_PRICE)
+        status, _ = self.call("POST", "/machines", {**REG, "price_zat_hour": service.MAX_PRICE + 1})
+        self.assertEqual(status, 400)
+
+    def test_register_secret(self):
+        self.server.settings["register_secret"] = "s3cret"
+        for extra in ({}, {"secret": "wrong"}, {"secret": 5}):
+            with self.subTest(extra=extra):
+                status, data = self.call("POST", "/machines", {**REG, **extra})
+                self.assertEqual((status, data), (403, {"error": "forbidden"}))
+        self.assertEqual(self.wallet.created, [])
+        status, _ = self.call("POST", "/machines", {**REG, "secret": "s3cret"})
+        self.assertEqual(status, 201)
+        conn = db.connect(self.db_path)
+        dump = repr([tuple(r) for r in conn.execute("SELECT * FROM machine")])
+        conn.close()
+        self.assertNotIn("s3cret", dump)
+
+    def test_register_without_secret_setting_is_open(self):
+        self.assertNotIn("register_secret", self.server.settings)
+        self.assertEqual(self.call("POST", "/machines", {**REG, "secret": "any"})[0], 201)
+
+    def test_register_machine_limit(self):
+        for _ in range(service.MAX_MACHINES):
+            self.register()
+        status, data = self.call("POST", "/machines", REG)
+        self.assertEqual((status, data), (400, {"error": "too many machines"}))
+
+    def test_register_validation_and_wallet_failure(self):
+        for over in [{"price_zat_hour": 0}, {"price_zat_hour": True}, {"base_url": "ftp://x"},
+                     {"base_url": "http://" + "a" * 260}, {"cpus": 0}, {"mem_mb": 1.5},
+                     {"gpu": 2}, {"viewing_key": ""}, {"viewing_key": 5}]:
+            with self.subTest(over=over):
+                self.assertEqual(self.call("POST", "/machines", {**REG, **over})[0], 400)
+        self.assertEqual(self.wallet.created, [])
+        self.wallet.fail = True
+        status, data = self.call("POST", "/machines", REG)
+        self.assertEqual((status, data), (503, {"error": "wallet unavailable"}))
+        self.assertEqual(self.call("GET", "/machines")[1], [])
+
+    def test_deploy_without_machines_online_is_400(self):
+        self.register()  # зарегистрирована, но опроса не было
+        status, data = self.call("POST", "/deploys?minutes=60", raw=GZ)
+        self.assertEqual(status, 400)
+
+    def test_deploy_validation(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        for q, body in [("minutes=0", GZ), ("minutes=10081", GZ), ("minutes=x", GZ), ("", GZ),
+                        ("minutes=5&port=0", GZ), ("minutes=5&port=70000", GZ),
+                        ("minutes=5", b"plain"), ("minutes=5", b"")]:
+            with self.subTest(q=q, body=body):
+                self.assertEqual(self.call("POST", f"/deploys?{q}", raw=body)[0], 400)
+
+    def test_deploy_flow_status_invoice_and_agent(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        did = self.deploy(minutes=90)
+        status, st = self.call("GET", f"/deploys/{did}")
+        self.assertEqual(status, 200)
+        self.assertEqual(st["replicas"], [{"machine_id": mid, "state": "assigned", "url": None,
+                                           "paid_until": 0, "error": None, "available": None}])
+        self.assertIsNone(st["invoice"])
+        self.assertEqual(self.call("GET", "/agent/jobs", token=token)[1],
+                         [{"deploy_id": did, "port": 8080, "state": "assigned", "paid_until": 0}])
+        status, body = self.call("GET", f"/agent/deploys/{did}/archive", token=token)
+        self.assertEqual((status, body), (200, GZ))
+        # счёт появляется после сборки (фоновый шаг)
+        self.assertEqual(self.set_replica(token, did, "building")[0], 204)
+        self.assertEqual(self.set_replica(token, did, "building")[0], 204)  # повтор допустим
+        self.assertEqual(self.set_replica(token, did, "ready", host_port=20001, error="x" * 5000)[0], 204)
+        service.make_invoices(self.db_path, self.wallet, 5000)
+        st = self.call("GET", f"/deploys/{did}")[1]
+        self.assertEqual(st["replicas"][0]["url"], "http://10.0.0.1:20001")
+        self.assertEqual(len(st["replicas"][0]["error"]), 4096)
+        inv = st["invoice"]
+        self.assertEqual((inv["minutes"], inv["expires"]), (90, 5000 + 1800))
+        self.assertEqual(inv["lines"], [{"machine_id": mid, "address": "u1addr1",
+                                         "amount_zat": 5400, "received_zat": 0}])
+
+    def test_replica_transitions_and_paid_guard(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        did = self.deploy()
+        self.assertEqual(self.set_replica(token, did, "ready")[0], 409)     # через building
+        self.assertEqual(self.set_replica(token, did, "assigned")[0], 400)  # не от агента
+        self.assertEqual(self.set_replica(token, did, "building")[0], 204)
+        self.assertEqual(self.set_replica(token, did, "ready")[0], 204)
+        self.assertEqual(self.set_replica(token, did, "running")[0], 409)   # не оплачено
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("UPDATE replica SET paid_until = ?", (int(time.time()) + 600,))
+        conn.close()
+        self.assertEqual(self.set_replica(token, did, "running")[0], 204)
+        self.assertEqual(self.set_replica(token, did, "ready")[0], 409)
+        self.assertEqual(self.set_replica(token, did, "stopped")[0], 204)
+        self.assertEqual(self.set_replica(token, did, "running")[0], 204)   # stopped -> running
+        self.assertEqual(self.set_replica(token, "0" * 32, "building")[0], 404)
+
+    def test_agent_cannot_see_foreign_deploy(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        did = self.deploy()
+        _, other = self.register()  # без опроса: копии нет
+        self.assertEqual(self.call("GET", f"/agent/deploys/{did}/archive", token=other)[0], 404)
+        self.assertEqual(self.set_replica(other, did, "building")[0], 404)
+        self.assertEqual(self.call("GET", "/agent/jobs", token=other)[1], [])
+
+    def test_extend_invoice(self):
+        mid, token = self.register()
+        self.seen(mid, token)
+        did = self.deploy()
+        path = f"/deploys/{did}/invoices"
+        self.assertEqual(self.call("POST", path, {"minutes": 30})[0], 400)  # копия ещё assigned
+        self.set_replica(token, did, "building")
+        self.set_replica(token, did, "ready")
+        self.assertEqual(self.call("POST", path, {"minutes": 0})[0], 400)
+        self.assertEqual(self.call("POST", f"/deploys/{'1' * 32}/invoices", {"minutes": 5})[0], 404)
+        self.wallet.fail = True
+        self.assertEqual(self.call("POST", path, {"minutes": 30}), (503, {"error": "wallet unavailable"}))
+        self.wallet.fail = False
+        status, data = self.call("POST", path, {"minutes": 30})
+        self.assertEqual(status, 201)
+        inv = data["invoice"]
+        self.assertEqual(inv["minutes"], 30)
+        self.assertEqual([(x["machine_id"], x["amount_zat"]) for x in inv["lines"]], [(mid, 1800)])
+        self.assertEqual(self.call("GET", f"/deploys/{did}")[1]["invoice"], inv)
+
+
+
+class TestApp(ServiceTest):
+    """T019: единый адрес /app/{id}."""
+
+    def setUp(self):
+        super().setUp()
+        self.did = "ab" * 16
+        now = int(time.time())
+        conn = db.connect(self.db_path)
+        with conn:
+            for m, url in (("m1", "http://10.0.0.1"), ("m2", "http://10.0.0.2")):
+                conn.execute(
+                    "INSERT INTO machine(id, token_hash, price_zat_hour, base_url, cpus, mem_mb,"
+                    " wallet_account) VALUES (?, ?, 100, ?, 2, 1024, 1)",
+                    (m, service.token_hash(m), url))
+            conn.execute("INSERT INTO deploy(id, archive, created) VALUES (?, x'1f8b', ?)",
+                         (self.did, now))
+        conn.close()
+        self.now = now
+
+    def replica(self, machine, state="running", port=20001, checks=()):
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("INSERT INTO replica(deploy_id, machine_id, state, host_port)"
+                         " VALUES (?, ?, ?, ?)", (self.did, machine, state, port))
+            for i, ok in enumerate(checks):
+                conn.execute("INSERT INTO checks(deploy_id, machine_id, ts, ok) VALUES (?, ?, ?, ?)",
+                             (self.did, machine, self.now + i, ok))
+        conn.close()
+
+    def get(self):
+        status, _, data, r = self.request("GET", f"/app/{self.did}")
+        return status, json.loads(data), r.getheader("Location")
+
+    def test_redirect_to_live_replica(self):
+        self.replica("m1", checks=[1])
+        status, _, loc = self.get()
+        self.assertEqual((status, loc), (302, "http://10.0.0.1:20001/"))
+
+    def test_skips_replica_with_failed_last_check_or_not_running(self):
+        self.replica("m1", port=20001, checks=[1, 0])  # последняя проверка неуспешна
+        self.replica("m2", port=20002, checks=[0, 1])  # последняя успешна
+        for _ in range(3):
+            self.assertEqual(self.get()[2], "http://10.0.0.2:20002/")
+
+    def test_503_when_no_replica(self):
+        self.assertEqual(self.get()[:2], (503, {"error": "no replica available"}))
+        self.replica("m1", checks=[0])
+        self.replica("m2", state="stopped", checks=[1])
+        status, body, loc = self.get()
+        self.assertEqual((status, body, loc), (503, {"error": "no replica available"}, None))
+
+    def test_no_check_yet_is_not_available(self):
+        self.replica("m1")
+        self.assertEqual(self.get()[0], 503)
+
+    def test_404_unknown_and_bad_id(self):
+        self.assertEqual(self.request("GET", f"/app/{'1' * 32}")[0], 404)
+        self.assertEqual(self.request("GET", "/app/zz")[0], 404)
+
+    def test_location_has_no_line_breaks(self):
+        self.replica("m1", checks=[1])
+        _, _, _, r = self.request("GET", f"/app/{self.did}?x=%0d%0aSet-Cookie:a")
+        loc = r.getheader("Location")
+        self.assertEqual(loc, "http://10.0.0.1:20001/")
+        self.assertFalse(set(loc) & set("\r\n"))
+        self.assertIsNone(r.getheader("Set-Cookie"))
+
+
+class JobWallet:
+    def __init__(self):
+        self.n = 0
+        self.fail = False
+        self.entries = {}
+
+    def create_watch_account(self, name, viewing_key):
+        pass
+
+    def new_address(self, name):
+        if self.fail:
+            raise WalletError("secret")
+        self.n += 1
+        return f"u1job{self.n}"
+
+    def incoming(self, name):
+        return list(self.entries.get(name, []))
+
+    def pay(self, name, address, amount, memo):
+        self.entries.setdefault(name, []).append(
+            {"txid": "%064x" % (len(self.entries.get(name, [])) + 1), "output_index": 0,
+             "address": address, "amount_zat": amount, "memo": memo, "confirmations": 1})
+
+
+class TestJobs(ServiceTest):
+    """T020: разовые задачи на GPU."""
+
+    def setUp(self):
+        super().setUp()
+        self.wallet = JobWallet()
+        self.server.settings["wallet"] = self.wallet
+
+    def call(self, method, path, data=None, token=None, raw=None):
+        h = {"Authorization": f"Bearer {token}"} if token else {}
+        body = raw if raw is not None else (None if data is None else json.dumps(data).encode())
+        status, ctype, payload, _ = self.request(method, path, body, h)
+        if ctype == "application/json":
+            payload = json.loads(payload)
+        return status, payload
+
+    def register(self, price=3600, **over):
+        data = {"price_zat_hour": price, "base_url": "http://10.0.0.1", "cpus": 2, "mem_mb": 512,
+                "gpu": 1, "viewing_key": "uview-secret", **over}
+        status, res = self.call("POST", "/machines", data)
+        self.assertEqual(status, 201, res)
+        self.assertEqual(self.call("GET", "/agent/jobs", token=res["token"])[0], 200)
+        return res["machine_id"], res["token"]
+
+    def create(self, seconds=None):
+        q = "" if seconds is None else f"?max_seconds={seconds}"
+        return self.call("POST", "/jobs" + q, raw=b"\x1f\x8bjob")
+
+    def report(self, token, job_id, state, **extra):
+        return self.call("POST", f"/agent/gpu-jobs/{job_id}", {"state": state, **extra}, token)
+
+    def finished(self, price=3600, power=2, seconds=100, output="result 42"):
+        mid, token = self.register(price, gpu_power=power)
+        status, data = self.create()
+        self.assertEqual(status, 201, data)
+        job = data["job_id"]
+        self.assertEqual(self.report(token, job, "running")[0], 204)
+        self.assertEqual(self.report(token, job, "done", seconds=seconds, output=output)[0], 204)
+        return mid, token, job
+
+    def test_register_gpu_power(self):
+        for over, want in (({}, 1), ({"gpu_power": 7}, 7), ({"gpu": 0, "gpu_power": 5}, 0),
+                           ({"gpu": 0}, 0)):
+            with self.subTest(over=over):
+                mid, _ = self.register(**over)
+                got = {m["id"]: m for m in self.call("GET", "/machines")[1]}[mid]["gpu_power"]
+                self.assertEqual(got, want)
+        for bad in (0, 1025, -1, 1.5, True, "3"):
+            with self.subTest(bad=bad):
+                status, _ = self.call("POST", "/machines", {
+                    "price_zat_hour": 1, "base_url": "http://h", "cpus": 1, "mem_mb": 1,
+                    "gpu": 1, "gpu_power": bad, "viewing_key": "k"})
+                self.assertEqual(status, 400)
+
+    def test_no_gpu_machines_is_400(self):
+        mid, token = self.register(gpu=0)
+        self.assertEqual(self.create(), (400, {"error": "no gpu machines online"}))
+        self.assertEqual(self.call("GET", "/agent/gpu-jobs", token=token), (200, []))
+
+    def test_create_validation(self):
+        self.register()
+        for q in ("0", "301", "x", "-1"):
+            with self.subTest(q=q):
+                self.assertEqual(self.create(q)[0], 400)
+        self.assertEqual(self.call("POST", "/jobs", raw=b"notgzip")[0], 400)
+
+    def test_cheapest_machine_chosen_without_replicas_and_invoice(self):
+        self.register(price=3600, gpu_power=10)   # 36000
+        cheap, token = self.register(price=5000, gpu_power=2)  # 10000
+        self.register(price=1, gpu=0)
+        status, data = self.create()
+        job = data["job_id"]
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["state"], st["machine_id"], st["power"], st["price_zat_hour"]),
+                         ("queued", cheap, 2, 5000))
+        self.assertEqual((st["cost_zat"], st["invoice"], st["output"]), (None, None, None))
+        conn = db.connect(self.db_path)
+        counts = [conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+                  for t in ("replica", "invoice", "invoice_line")]
+        conn.close()
+        self.assertEqual(counts, [0, 0, 0])
+        service.make_invoices(self.db_path, self.wallet, 1000)
+        self.assertEqual(self.wallet.n, 0)
+        self.assertEqual(self.call("GET", "/agent/gpu-jobs", token=token)[1],
+                         [{"job_id": job, "max_seconds": 120}])
+        self.assertEqual(self.call("GET", "/agent/jobs", token=token)[1], [])
+
+    def test_agent_report_transitions(self):
+        mid, token = self.register()
+        job = self.create(30)[1]["job_id"]
+        self.assertEqual(self.report(token, job, "bogus")[0], 400)
+        self.assertEqual(self.report(token, job, "done", seconds=5)[0], 204)  # queued -> done
+        self.assertEqual(self.report(token, job, "running")[0], 409)
+        self.assertEqual(self.report(token, job, "failed", output="x")[0], 409)
+        job2 = self.create(30)[1]["job_id"]
+        self.assertEqual(self.report(token, job2, "running")[0], 204)
+        self.assertEqual(self.report(token, job2, "running")[0], 409)
+        self.assertEqual(self.report(token, job2, "done", seconds=0)[0], 400)
+        self.assertEqual(self.report(token, job2, "done", seconds=91)[0], 400)  # > max + 60
+        self.assertEqual(self.report(token, job2, "done", seconds=90.0)[0], 400)
+        self.assertEqual(self.report(token, job2, "done", seconds=90, output=5)[0], 400)
+        self.assertEqual(self.report(token, job2, "failed", output="timeout")[0], 204)
+        st = self.call("GET", f"/jobs/{job2}")[1]
+        self.assertEqual((st["state"], st["output"], st["cost_zat"]), ("failed", "timeout", None))
+        self.assertEqual(self.call("GET", "/agent/gpu-jobs", token=token)[1], [])
+
+    def test_output_truncated_and_nul_removed(self):
+        mid, token = self.register()
+        job = self.create()[1]["job_id"]
+        self.report(token, job, "running")
+        text = "a\x00" + "я" * 70000
+        self.assertEqual(self.report(token, job, "done", seconds=1, output=text)[0], 204)
+        conn = db.connect(self.db_path)
+        out = conn.execute("SELECT output FROM job").fetchone()[0]
+        conn.close()
+        self.assertLessEqual(len(out.encode()), service.MAX_OUTPUT)
+        self.assertNotIn("\x00", out)
+        self.assertTrue(out.startswith("aя"))
+
+    def test_other_machine_cannot_report_or_download(self):
+        mid, token = self.register()
+        _, other = self.register(price=9999)  # дороже: задача уйдёт на первую
+        job = self.create()[1]["job_id"]
+        self.assertEqual(self.call("GET", f"/agent/deploys/{job}/archive", token=token)[0], 200)
+        self.assertEqual(self.call("GET", f"/agent/deploys/{job}/archive", token=other)[0], 404)
+        self.assertEqual(self.report(other, job, "running")[0], 404)
+        self.assertEqual(self.report(other, job, "failed", output="x")[0], 404)
+        self.assertEqual(self.call("GET", "/agent/gpu-jobs", token=other)[1], [])
+        self.assertEqual(self.call("GET", f"/jobs/{job}")[1]["state"], "queued")
+        self.assertEqual(self.call("POST", f"/agent/gpu-jobs/{job}", {"state": "running"})[0], 401)
+
+    def test_cost_invoice_once_and_output_after_payment(self):
+        mid, token, job = self.finished(price=3600, power=2, seconds=100)
+        cost = 2 * 100 * 3600 // 3600
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["state"], st["cost_zat"], st["seconds"], st["invoice"], st["output"]),
+                         ("done", cost, 100, None, None))
+        service.make_job_invoices(self.db_path, self.wallet, 5000)
+        service.make_job_invoices(self.db_path, self.wallet, 5001)  # повтор: тот же счёт
+        self.assertEqual(self.wallet.n, 1)
+        st = self.call("GET", f"/jobs/{job}")[1]
+        inv = st["invoice"]
+        self.assertEqual((inv["minutes"], inv["expires"]), (1, 5000 + service.INVOICE_TTL))
+        self.assertEqual([(l["machine_id"], l["amount_zat"], l["received_zat"]) for l in inv["lines"]],
+                         [(mid, cost, 0)])
+        self.assertIsNone(st["output"])
+        addr = inv["lines"][0]["address"]
+        self.wallet.pay(mid, addr, cost - 1, job)  # недоплата
+        service.check_payments(self.db_path, self.wallet, 5010)
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["invoice"]["lines"][0]["received_zat"], st["output"]), (cost - 1, None))
+        self.wallet.pay(mid, addr, 1, "f" * 32)  # чужое memo не засчитывается
+        service.check_payments(self.db_path, self.wallet, 5011)
+        self.assertIsNone(self.call("GET", f"/jobs/{job}")[1]["output"])
+        self.wallet.pay(mid, addr, 1, job)
+        service.check_payments(self.db_path, self.wallet, 5012)
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["invoice"]["lines"][0]["received_zat"], st["output"]), (cost, "result 42"))
+        conn = db.connect(self.db_path)
+        self.assertEqual(conn.execute("SELECT count(*) FROM replica").fetchone()[0], 0)
+        conn.close()
+
+    def test_cost_rounds_up(self):
+        mid, token, job = self.finished(price=1000, power=1, seconds=1)
+        service.make_job_invoices(self.db_path, self.wallet, 5000)
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["cost_zat"], st["invoice"]["lines"][0]["amount_zat"]), (1, 1))
+
+    def test_wallet_failure_retries_later(self):
+        mid, token, job = self.finished()
+        self.wallet.fail = True
+        service.make_job_invoices(self.db_path, self.wallet, 5000)
+        self.assertIsNone(self.call("GET", f"/jobs/{job}")[1]["invoice"])
+        self.wallet.fail = False
+        service.make_job_invoices(self.db_path, self.wallet, 5001)
+        self.assertIsNotNone(self.call("GET", f"/jobs/{job}")[1]["invoice"])
+
+    def test_failed_job_has_no_invoice(self):
+        mid, token = self.register()
+        job = self.create()[1]["job_id"]
+        self.report(token, job, "failed", output="build error")
+        service.make_job_invoices(self.db_path, self.wallet, 5000)
+        st = self.call("GET", f"/jobs/{job}")[1]
+        self.assertEqual((st["state"], st["output"], st["invoice"]), ("failed", "build error", None))
+
+    def test_unknown_job_404(self):
+        self.assertEqual(self.call("GET", f"/jobs/{'1' * 32}")[0], 404)
 
 
 if __name__ == "__main__":

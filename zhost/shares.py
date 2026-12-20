@@ -52,6 +52,14 @@ def share_zat(uptime_seconds, price_zat_hour):
     return up * price // 3600
 
 
+def job_cost_zat(power, seconds, price_zat_hour):
+    """Стоимость разовой задачи в затоши: power * seconds * price / 3600, округление вверх."""
+    pw = _int("power", power, 1)
+    sec = _int("seconds", seconds, 1)
+    price = _int("price_zat_hour", price_zat_hour, 1)
+    return _fits("cost_zat", (pw * sec * price + 3599) // 3600, MAX_ZAT)
+
+
 def select_machines(machines):
     """Машины для счёта.
 

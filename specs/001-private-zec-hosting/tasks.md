@@ -53,13 +53,13 @@
 
 **Independent Test**: `quickstart.md`, сценарий 1.
 
-- [ ] T007 [US1] Регистрация и список машин в `zhost/service.py` с тестом в `tests/test_service.py`: `POST /machines` и `GET /machines` по `contracts/http-api.md`; поля по `data-model.md` `machine.price_zat_hour`, `machine.base_url`, `machine.wallet_account`, `machine.last_seen`; ключ просмотра передаётся в `zhost/wallet.py` и в базу не пишется; токен отдаётся один раз
-- [ ] T008 [US1] Приём деплоя и статус в `zhost/service.py` с тестом в `tests/test_service.py`: `POST /deploys` и `GET /deploys/{id}` по `contracts/http-api.md`; проверки по `data-model.md` `deploy.archive`, `deploy.port`, `deploy.id`; копии создаются для всех машин в сети; отказ, если машин нет
-- [ ] T009 [US1] Запросы агента и выставление счёта в `zhost/service.py` с тестом в `tests/test_service.py`: `GET /agent/jobs`, `GET /agent/deploys/{id}/archive`, `POST /agent/replicas/{deploy_id}` по `contracts/http-api.md`; допустимые переходы по `data-model.md` `replica.state`; счёт создаётся, когда все копии вышли из `assigned` и `building`, по `data-model.md` `invoice.expires`, `invoice_line.address`, `invoice_line.amount_zat` (расчёт из `zhost/shares.py`)
-- [ ] T010 [US1] Цикл проверки оплаты в `zhost/service.py` с тестом в `tests/test_payments.py`: синхронизация кошелька, запись по `data-model.md` `payment` (один зачёт на пару `txid`, `output_index`), привязка по адресу и memo, обновление `invoice_line.received_zat` и `replica.paid_until`; покрыть недоплату, переплату, чужой memo, повторный платёж
-- [ ] T011 [P] [US1] Агент в `zhost/agent.py` с тестом в `tests/test_agent.py`: команды `register` и `run` по `contracts/cli.md`; сборка образа из архива через стандартный ввод `docker build`; запуск только при `data-model.md` `replica.paid_until` больше текущего времени; остановка по сроку по своим часам; `docker` вызывается списком аргументов без shell
-- [ ] T012 [P] [US1] Клиент заказчика в `zhost/cli.py` с тестом в `tests/test_cli.py`: команды `deploy`, `pay`, `status` по `contracts/cli.md`; `pay` платит всем строкам счёта одной транзакцией через `zhost/wallet.py`, memo равен номеру деплоя
-- [ ] T013 [US1] Продление: `POST /deploys/{id}/invoices` в `zhost/service.py` и команда `extend` в `zhost/cli.py` с тестом в `tests/test_service.py`; оплата до истечения срока продлевает `data-model.md` `replica.paid_until` без остановки копии
+- [x] T007 [US1] Регистрация и список машин в `zhost/service.py` с тестом в `tests/test_service.py`: `POST /machines` и `GET /machines` по `contracts/http-api.md`; поля по `data-model.md` `machine.price_zat_hour`, `machine.base_url`, `machine.wallet_account`, `machine.last_seen`; ключ просмотра передаётся в `zhost/wallet.py` и в базу не пишется; токен отдаётся один раз
+- [x] T008 [US1] Приём деплоя и статус в `zhost/service.py` с тестом в `tests/test_service.py`: `POST /deploys` и `GET /deploys/{id}` по `contracts/http-api.md`; проверки по `data-model.md` `deploy.archive`, `deploy.port`, `deploy.id`; копии создаются для всех машин в сети; отказ, если машин нет
+- [x] T009 [US1] Запросы агента и выставление счёта в `zhost/service.py` с тестом в `tests/test_service.py`: `GET /agent/jobs`, `GET /agent/deploys/{id}/archive`, `POST /agent/replicas/{deploy_id}` по `contracts/http-api.md`; допустимые переходы по `data-model.md` `replica.state`; счёт создаётся, когда все копии вышли из `assigned` и `building`, по `data-model.md` `invoice.expires`, `invoice_line.address`, `invoice_line.amount_zat` (расчёт из `zhost/shares.py`)
+- [x] T010 [US1] Цикл проверки оплаты в `zhost/service.py` с тестом в `tests/test_payments.py`: синхронизация кошелька, запись по `data-model.md` `payment` (один зачёт на пару `txid`, `output_index`), привязка по адресу и memo, обновление `invoice_line.received_zat` и `replica.paid_until`; покрыть недоплату, переплату, чужой memo, повторный платёж
+- [x] T011 [P] [US1] Агент в `zhost/agent.py` с тестом в `tests/test_agent.py`: команды `register` и `run` по `contracts/cli.md`; сборка образа из архива через стандартный ввод `docker build`; запуск только при `data-model.md` `replica.paid_until` больше текущего времени; остановка по сроку по своим часам; `docker` вызывается списком аргументов без shell
+- [x] T012 [P] [US1] Клиент заказчика в `zhost/cli.py` с тестом в `tests/test_cli.py`: команды `deploy`, `pay`, `status` по `contracts/cli.md`; `pay` платит всем строкам счёта одной транзакцией через `zhost/wallet.py`, memo равен номеру деплоя
+- [x] T013 [US1] Продление: `POST /deploys/{id}/invoices` в `zhost/service.py` и команда `extend` в `zhost/cli.py` с тестом в `tests/test_service.py`; оплата до истечения срока продлевает `data-model.md` `replica.paid_until` без остановки копии
 
 **Checkpoint**: сценарий 1 из `quickstart.md` проходит на одной машине.
 
@@ -71,8 +71,8 @@
 
 **Independent Test**: `quickstart.md`, сценарий 2.
 
-- [ ] T014 [US2] Изоляция в `zhost/agent.py` с тестом в `tests/test_agent.py`: лимиты памяти, процессора и числа процессов, запрет повышения привилегий, сброс возможностей контейнера; файл токена создаётся с правами только для владельца; тест проверяет собранный список аргументов `docker run`
-- [ ] T015 [US2] Срок без сервиса в `zhost/agent.py` с тестом в `tests/test_agent.py`: агент хранит `data-model.md` `replica.paid_until` у себя, останавливает копию по сроку при недоступном сервисе и после своего перезапуска (FR-012)
+- [x] T014 [US2] Изоляция в `zhost/agent.py` с тестом в `tests/test_agent.py`: лимиты памяти, процессора и числа процессов, запрет повышения привилегий, сброс возможностей контейнера; файл токена создаётся с правами только для владельца; тест проверяет собранный список аргументов `docker run`
+- [x] T015 [US2] Срок без сервиса в `zhost/agent.py` с тестом в `tests/test_agent.py`: агент хранит `data-model.md` `replica.paid_until` у себя, останавливает копию по сроку при недоступном сервисе и после своего перезапуска (FR-012)
 - [ ] T016 [US2] РУЧНАЯ. Запустить агент на Windows-машине с Docker Desktop и пройти сценарий 2 из `specs/001-private-zec-hosting/quickstart.md` на двух машинах; расхождения записать в `specs/001-private-zec-hosting/research.md`
 
 **Checkpoint**: сценарии 1 и 2 проходят на двух машинах. Этап 1 конституции пройден.
@@ -85,8 +85,8 @@
 
 **Independent Test**: `quickstart.md`, сценарий 3.
 
-- [ ] T017 [US3] Цикл проверки доступности в `zhost/service.py` с тестом в `tests/test_health.py`: запись по `data-model.md` `check.ok` для каждой копии в состоянии `running`; `GET /deploys/{id}` показывает доступность каждой копии
-- [ ] T018 [US3] Отчёт и продление по долям в `zhost/service.py` и `zhost/cli.py` с тестом в `tests/test_service.py`: `GET /deploys/{id}/report` и команда `report` по контрактам; счёт на продление исключает машины с нулевой доступностью за прошлый период (расчёт из `zhost/shares.py`)
+- [x] T017 [US3] Цикл проверки доступности в `zhost/service.py` с тестом в `tests/test_health.py`: запись по `data-model.md` `check.ok` для каждой копии в состоянии `running`; `GET /deploys/{id}` показывает доступность каждой копии
+- [x] T018 [US3] Отчёт и продление по долям в `zhost/service.py` и `zhost/cli.py` с тестом в `tests/test_service.py`: `GET /deploys/{id}/report` и команда `report` по контрактам; счёт на продление исключает машины с нулевой доступностью за прошлый период (расчёт из `zhost/shares.py`)
 
 **Checkpoint**: сценарий 3 проходит. Этап 2 конституции пройден.
 
@@ -98,7 +98,7 @@
 
 **Independent Test**: открыть единый адрес, выключить одну машину, адрес продолжает отвечать.
 
-- [ ] T019 [US4] Единый адрес в `zhost/service.py` с тестом в `tests/test_service.py`: `GET /app/{deploy_id}` перенаправляет на адрес любой копии, прошедшей последнюю проверку доступности; `503`, если таких нет. Начинать только после T018 и до заморозки кода
+- [x] T019 [US4] Единый адрес в `zhost/service.py` с тестом в `tests/test_service.py`: `GET /app/{deploy_id}` перенаправляет на адрес любой копии, прошедшей последнюю проверку доступности; `503`, если таких нет. Начинать только после T018 и до заморозки кода
 
 ---
 
@@ -108,7 +108,7 @@
 
 **Independent Test**: отправить эталонную задачу, получить результат и расчёт стоимости.
 
-- [ ] T020 [US5] Задача на GPU в `zhost/agent.py`, `zhost/service.py`, `zhost/cli.py` с тестом расчёта в `tests/test_shares.py`: агент объявляет видеокарту и измеренную мощность, запускает контейнер с доступом к ней, сервис считает стоимость. Начинать только после T019 и до заморозки кода
+- [x] T020 [US5] Задача на GPU в `zhost/agent.py`, `zhost/service.py`, `zhost/cli.py` с тестом расчёта в `tests/test_shares.py`: агент объявляет видеокарту и измеренную мощность, запускает контейнер с доступом к ней, сервис считает стоимость. Начинать только после T019 и до заморозки кода
 
 ---
 
@@ -116,7 +116,7 @@
 
 **Purpose**: этап 3 конституции. Начинается 2026-12-20 в 18:00 (UTC+5) независимо от готовности.
 
-- [ ] T021 [P] `README.md` по шаблону хакатона: команда, описание, интеграция с Zcash (что скрыто, что не скрыто, кто что видит — FR-027), установка, запуск, тестирование, ограничения, что сделано до события, где использован код, написанный ИИ
+- [x] T021 [P] `README.md` по шаблону хакатона: команда, описание, интеграция с Zcash (что скрыто, что не скрыто, кто что видит — FR-027), установка, запуск, тестирование, ограничения, что сделано до события, где использован код, написанный ИИ
 - [ ] T022 РУЧНАЯ. Пройти все четыре сценария `specs/001-private-zec-hosting/quickstart.md`, включая сценарий 4: в журналах и базе нет IP-адресов, ключей и токенов
 - [ ] T023 РУЧНАЯ. Записать видео до 3 минут, создать репозиторий на GitHub, отправить код, заполнить форму сдачи с полным хешем коммита
 

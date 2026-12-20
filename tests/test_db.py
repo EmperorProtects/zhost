@@ -44,7 +44,7 @@ class DbTest(unittest.TestCase):
         names = {r["name"] for r in self.c.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertEqual(names, {"machine", "deploy", "replica", "invoice",
-                                 "invoice_line", "payment", "checks"})
+                                 "invoice_line", "payment", "checks", "job"})
 
     def test_no_ip_or_viewing_key_columns(self):
         for t in ("machine", "deploy", "replica", "invoice", "invoice_line",
@@ -161,7 +161,7 @@ class DbTest(unittest.TestCase):
     def test_exact_columns_match_data_model(self):
         expected = {
             "machine": ["id", "token_hash", "price_zat_hour", "base_url", "cpus", "mem_mb",
-                        "gpu", "wallet_account", "last_seen"],
+                        "gpu", "gpu_power", "wallet_account", "last_seen"],
             "deploy": ["id", "archive", "port", "created"],
             "replica": ["deploy_id", "machine_id", "state", "host_port", "error",
                         "paid_until"],
@@ -171,6 +171,8 @@ class DbTest(unittest.TestCase):
             "payment": ["txid", "output_index", "machine_id", "address", "amount_zat",
                         "memo", "seen"],
             "checks": ["deploy_id", "machine_id", "ts", "ok"],
+            "job": ["deploy_id", "machine_id", "state", "max_seconds", "seconds", "power",
+                    "price_zat_hour", "output", "created"],
         }
         for t, want in expected.items():
             self.assertEqual(sorted(self.cols(t)), sorted(want), t)
@@ -439,7 +441,7 @@ class DbTest(unittest.TestCase):
             self.assertEqual(c2.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             names = {r[0] for r in c2.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
-            self.assertEqual(len(names), 7)
+            self.assertEqual(len(names), 8)
             c2.close()
             c3 = db.connect(p)
             self.assertEqual(c3.execute("SELECT count(*) FROM machine").fetchone()[0], 1)
@@ -526,6 +528,52 @@ class HardeningTest(unittest.TestCase):
         for url in ("file:///etc/passwd", "javascript:x", "ftp://h", "http://", "h"):
             self.bad("UPDATE machine SET base_url = ?", url)
         self.c.execute("UPDATE machine SET base_url = 'https://h.example:8443'")
+
+
+class JobSchemaTest(unittest.TestCase):
+    setUp = DbTest.setUp
+    machine = DbTest.machine
+    deploy = DbTest.deploy
+    bad = DbTest.bad
+
+    def job(self, **over):
+        v = {"deploy_id": DID, "machine_id": "m1", "state": "queued", "max_seconds": 60,
+             "seconds": None, "power": 2, "price_zat_hour": 100, "output": None, "created": 1}
+        v.update(over)
+        self.c.execute("INSERT INTO job(%s) VALUES (%s)" % (",".join(v), ",".join("?" * len(v))),
+                       list(v.values()))
+
+    def test_gpu_power_range(self):
+        self.machine()
+        for good in (0, 1, 1024):
+            self.c.execute("UPDATE machine SET gpu_power = ?", (good,))
+        for bad in (-1, 1025, 1.5, None):
+            self.bad(self.c.execute, "UPDATE machine SET gpu_power = ?", (bad,))
+        self.assertEqual(self.c.execute("SELECT gpu_power FROM machine").fetchone()[0], 1024)
+
+    def test_job_constraints(self):
+        self.machine()
+        self.deploy()
+        self.job()
+        self.bad(self.job)  # один деплой - одна задача
+        self.deploy("1" * 32)
+        for over in ({"state": "bogus"}, {"max_seconds": 0}, {"max_seconds": 301}, {"seconds": 0},
+                     {"seconds": 1.5}, {"power": 0}, {"power": 1025}, {"price_zat_hour": 0},
+                     {"output": "a\x00b"}, {"output": "x" * 65537}, {"machine_id": "nope"},
+                     {"deploy_id": "2" * 32}):
+            with self.subTest(over=over):
+                self.bad(self.job, **{"deploy_id": "1" * 32, **over})
+        self.job(deploy_id="1" * 32, state="done", seconds=5, output="x" * 65536)
+
+    def test_old_schema_is_not_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "old.db")
+            c = sqlite3.connect(p)
+            c.execute("CREATE TABLE machine (id TEXT, gpu INTEGER)")
+            c.commit()
+            c.close()
+            with self.assertRaises(RuntimeError):
+                db.connect(p)
 
 if __name__ == "__main__":
     unittest.main()

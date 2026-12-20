@@ -25,3 +25,36 @@ JSON в теле запроса и ответа, кроме загрузки и 
 - `GET /agent/deploys/{id}/archive` → архив tar.gz. `404`, если деплой не назначен этой машине.
 - `POST /agent/replicas/{deploy_id}` `{state, host_port, error}` → `204`.
   Допустимые состояния от агента: `building`, `ready`, `failed`, `running`, `stopped`.
+
+## Единый адрес приложения (User Story 4, без авторизации)
+
+- `GET /app/{deploy_id}` → `302` с заголовком `Location: <base_url>:<host_port>/` любой копии
+  в состоянии `running`, у которой последняя проверка доступности успешна. `503
+  {"error": "no replica available"}`, если таких нет; `404` — неизвестный деплой.
+  `Location` собирается только из `base_url` машины и порта, без данных запроса.
+
+## Разовая задача на GPU (User Story 5)
+
+Для заказчика (без авторизации; номер задачи — секрет заказчика, он же memo платежа):
+
+- `POST /jobs?max_seconds=N` (1..300, по умолчанию 120), тело — архив tar.gz (те же проверки,
+  что у `POST /deploys`) → `201 {job_id}`. Выбирается одна машина в сети с `gpu` = 1, самая
+  дешёвая по `price_zat_hour × gpu_power`; нет таких → `400 {"error": "no gpu machines online"}`.
+  Копии (`replica`) для задачи не создаются.
+- `GET /jobs/{id}` →
+  `{job_id, state, machine_id, power, seconds, price_zat_hour, cost_zat, invoice, output}`.
+  `cost_zat` = `power × seconds × price_zat_hour / 3600` (вверх), `null`, пока задача не `done`.
+  `invoice` — той же формы, что у деплоя, или `null` (счёт появляется фоновым шагом после
+  `done`). `output` отдаётся только когда строка счёта оплачена полностью; для `failed` — сразу
+  (текст ошибки), счёт не выставляется. `404` — неизвестный номер.
+
+Для агента (`Authorization: Bearer <токен>`):
+
+- `POST /machines` принимает необязательное `gpu_power` (целое 1..1024 при `gpu` = 1, по
+  умолчанию 1; при `gpu` = 0 всегда 0). `GET /machines` отдаёт `gpu_power`.
+- `GET /agent/gpu-jobs` → `[{job_id, max_seconds}]` — задачи этой машины в `queued`. Отмечает
+  машину в сети. Архив — `GET /agent/deploys/{id}/archive` (разрешён и для задач машины).
+- `POST /agent/gpu-jobs/{id}` `{state, seconds, output}` → `204`: `running` (из `queued`),
+  `done` и `failed` (из `queued` или `running`). При `done` `seconds` — целое 1..max_seconds+60,
+  `output` обрезается до 65536 байт, NUL удаляются. Чужая или неизвестная задача — `404`,
+  недопустимый переход — `409`. Тело запроса до 1 МБ.

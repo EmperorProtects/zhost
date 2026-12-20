@@ -348,6 +348,39 @@ class NoFloatTest(unittest.TestCase):
                 self.assertNotEqual(node.attr, "ceil")
 
 
+class JobCostTest(unittest.TestCase):
+    def test_exact_values(self):
+        self.assertEqual(shares.job_cost_zat(2, 100, 3600), 200)
+        self.assertEqual(shares.job_cost_zat(8, 3600, 1000), 8000)
+        self.assertEqual(shares.job_cost_zat(1, 1, 3600), 1)
+
+    def test_rounds_up(self):
+        self.assertEqual(shares.job_cost_zat(1, 1, 1), 1)      # 1/3600 -> 1
+        self.assertEqual(shares.job_cost_zat(1, 1, 3601), 2)   # 1.0003 -> 2
+        self.assertEqual(shares.job_cost_zat(3, 1200, 1), 1)   # ровно 1
+        self.assertEqual(shares.job_cost_zat(3, 1201, 1), 2)
+
+    def test_zero_and_negative_rejected(self):
+        for args in [(0, 1, 1), (1, 0, 1), (1, 1, 0), (-1, 1, 1), (1, -1, 1), (1, 1, -1)]:
+            with self.subTest(args=args):
+                with self.assertRaises(ValueError):
+                    shares.job_cost_zat(*args)
+
+    def test_bad_types_rejected(self):
+        for bad in BAD_INTS:
+            with self.subTest(bad=bad):
+                for args in [(bad, 1, 1), (1, bad, 1), (1, 1, bad)]:
+                    with self.assertRaises(TypeError):
+                        shares.job_cost_zat(*args)
+
+    def test_ceiling(self):
+        self.assertEqual(shares.job_cost_zat(1, 3600, shares.MAX_ZAT), shares.MAX_ZAT)
+        with self.assertRaises(ValueError):
+            shares.job_cost_zat(1, 3600, shares.MAX_ZAT + 1)
+        with self.assertRaises(ValueError):
+            shares.job_cost_zat(2 ** 62, 2 ** 62, 2 ** 62)
+
+
 if __name__ == "__main__":
     unittest.main()
 

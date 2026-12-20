@@ -2,7 +2,8 @@
 
 Как добавить обработчик пути: написать функцию handler(req) -> (код, тело) и поставить её
 в таблицу ROUTES вместо заглушки not_implemented. Тело: dict/list -> JSON,
-bytes -> application/gzip, код 204 -> без тела.
+bytes -> application/gzip, код 204 -> без тела. Третий элемент кортежа (необязательный) -
+словарь заголовков ответа: (302, {}, {"Location": url}).
   route(method, pattern, handler, auth=False, max_body=SMALL_BODY, write=None)
   Request: conn, params, query, body, machine, settings, now (целые секунды Unix,
            server.clock()).
@@ -24,6 +25,7 @@ FR-024: IP-адреса не пишутся. Журнал http.server отклю
 """
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -33,13 +35,17 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
 from urllib.parse import parse_qs
 
-from zhost import db
+from zhost import db, shares
+from zhost.wallet import Wallet, WalletError
 
 SMALL_BODY = 64 * 1024
+REPORT_BODY = 1024 * 1024  # отчёт агента о задаче: результат до 64 КБ, в JSON до 6x
 DEPLOY_BODY = 20 * 1024 * 1024  # как length(archive) <= 20971520 в схеме
 REQUEST_TIMEOUT = 30  # секунд на один recv: медленный клиент не держит поток вечно
 REQUEST_DEADLINE = 60  # секунд на весь запрос от начала обработки
@@ -112,20 +118,682 @@ def route(method, pattern, handler, auth=False, max_body=SMALL_BODY, write=None)
     return Route(method, re.compile(pattern), handler, auth, max_body, write)
 
 
+INVOICE_TTL = 1800  # секунд: expires = created + 30 минут (CHECK в схеме)
+ONLINE_WINDOW = 30  # машина «в сети», если опрос не старше 30 секунд
+MAX_MINUTES = 10080
+MAX_PRICE = 1_000_000_000_000  # затоши в час (10 000 ZEC); сумма строки остаётся ниже потолка схемы
+MAX_MACHINES = 64
+MAX_JOB_SECONDS = 300
+MAX_OUTPUT = 65536  # байт результата задачи
+BUILD_DEADLINE = 900  # секунд на сборку, потом копия assigned/building считается failed
+LOOP_INTERVAL = 5
+_URL = re.compile(r"https?://[^\s\x00-\x1f\x7f]+")
+_PORT = re.compile(r"[0-9]{1,5}")
+_MINUTES = re.compile(r"[0-9]{1,5}")
+_HEADER_BAD = re.compile(r"[\r\n\x00]")
+# Допустимые переходы состояния копии по запросу агента (data-model.md).
+_TRANSITIONS = {
+    "assigned": {"building"},
+    "building": {"ready", "failed"},
+    "ready": {"running"},
+    "running": {"stopped"},
+    "stopped": {"running"},
+}
+_AGENT_STATES = {"building", "ready", "failed", "running", "stopped"}
+
+
+def _wallet(req):
+    wallet = req.settings.get("wallet")
+    return wallet if wallet is not None else Wallet(req.settings["wallet_url"])
+
+
+def _is_int(value, low, high):
+    return type(value) is int and low <= value <= high
+
+
+def _new_id():
+    return secrets.token_hex(16)
+
+
+def _addresses(wallet, machine_ids):
+    """Новые адреса машин {machine_id: address}; вызывать вне транзакции."""
+    try:
+        return {m: wallet.new_address(m) for m in machine_ids}
+    except WalletError:
+        raise HttpError(503, "wallet unavailable") from None
+
+
+def _last_invoice(conn, deploy_id):
+    """Самый новый счёт деплоя, у которого есть строки, или None."""
+    return conn.execute(
+        "SELECT i.* FROM invoice i WHERE i.deploy_id = ?"
+        " AND EXISTS (SELECT 1 FROM invoice_line l WHERE l.invoice_id = i.id)"
+        " ORDER BY i.created DESC, i.rowid DESC LIMIT 1", (deploy_id,)).fetchone()
+
+
+def _check_counts(conn, deploy_id, machine_id, since):
+    """(всего проверок, успешных) машины по деплою с момента since включительно."""
+    row = conn.execute(
+        "SELECT count(*), coalesce(sum(ok), 0) FROM checks"
+        " WHERE deploy_id = ? AND machine_id = ? AND ts >= ?",
+        (deploy_id, machine_id, since)).fetchone()
+    return row[0], row[1]
+
+
+def _renewable_machines(conn, deploy_id, history=False):
+    """[(machine_id, price)] машин, которые попадают в счёт (select_machines). history=True:
+    продление, машины без доступности за прошлый период исключаются; машина без оплаты и без
+    проверок в прошлом периоде остаётся (иначе неоплаченный счёт блокировал бы продление)."""
+    rows = conn.execute(
+        "SELECT r.machine_id, r.state, r.paid_until, m.price_zat_hour FROM replica r"
+        " JOIN machine m ON m.id = r.machine_id WHERE r.deploy_id = ? ORDER BY r.machine_id",
+        (deploy_id,)).fetchall()
+    prev = _last_invoice(conn, deploy_id) if history else None
+    uptimes = {}
+    for r in rows:
+        up = None
+        if prev is not None:
+            total, ok = _check_counts(conn, deploy_id, r["machine_id"], prev["created"])
+            if ok > 0:
+                up = shares.uptime_seconds(ok)
+            elif total > 0 or r["paid_until"] > prev["created"]:
+                up = 0
+        uptimes[r["machine_id"]] = up
+    chosen = set(shares.select_machines(
+        [(r["machine_id"], r["state"], uptimes[r["machine_id"]]) for r in rows]))
+    return [(r["machine_id"], r["price_zat_hour"]) for r in rows if r["machine_id"] in chosen]
+
+
+def _write_lines(conn, invoice_id, minutes, addresses, prices):
+    for machine_id, address in addresses.items():
+        conn.execute(
+            "INSERT INTO invoice_line(invoice_id, machine_id, address, amount_zat)"
+            " VALUES (?, ?, ?, ?)",
+            (invoice_id, machine_id, address, shares.amount_zat(prices[machine_id], minutes)))
+
+
+def _invoice_dict(conn, row):
+    lines = conn.execute(
+        "SELECT machine_id, address, amount_zat, received_zat FROM invoice_line"
+        " WHERE invoice_id = ? ORDER BY machine_id", (row["id"],)).fetchall()
+    return {"id": row["id"], "minutes": row["minutes"], "expires": row["expires"],
+            "lines": [dict(r) for r in lines]}
+
+
+def machines_register(req):
+    data = json_body(req)
+    expected = req.settings.get("register_secret")
+    if expected:
+        given = data.get("secret")
+        if not isinstance(given, str) or not hmac.compare_digest(
+                given.encode("utf-8"), expected.encode("utf-8")):
+            raise HttpError(403, "forbidden")
+    price, url, vk = data.get("price_zat_hour"), data.get("base_url"), data.get("viewing_key")
+    cpus, mem, gpu = data.get("cpus"), data.get("mem_mb"), data.get("gpu", 0)
+    gpu_power = data.get("gpu_power")
+    if not _is_int(price, 1, MAX_PRICE):
+        raise HttpError(400, "bad price_zat_hour")
+    if not (isinstance(url, str) and len(url.encode("utf-8")) <= 256 and _URL.fullmatch(url)):
+        raise HttpError(400, "bad base_url")
+    if not _is_int(cpus, 1, 2 ** 31) or not _is_int(mem, 1, 2 ** 31):
+        raise HttpError(400, "bad cpus or mem_mb")
+    if type(gpu) is bool or _is_int(gpu, 0, 1):
+        gpu = int(gpu)
+    else:
+        raise HttpError(400, "bad gpu")
+    if gpu == 0:
+        gpu_power = 0
+    elif gpu_power is None:
+        gpu_power = 1
+    elif not _is_int(gpu_power, 1, 1024):
+        raise HttpError(400, "bad gpu_power")
+    if not (isinstance(vk, str) and 1 <= len(vk) <= 2048):
+        raise HttpError(400, "bad viewing_key")
+    if req.conn.execute("SELECT count(*) FROM machine").fetchone()[0] >= MAX_MACHINES:
+        raise HttpError(400, "too many machines")
+    machine_id = _new_id()
+    try:
+        _wallet(req).create_watch_account(machine_id, vk)
+    except WalletError:
+        raise HttpError(503, "wallet unavailable") from None
+    token = new_token()
+    req.conn.execute("BEGIN IMMEDIATE")
+    if req.conn.execute("SELECT count(*) FROM machine").fetchone()[0] >= MAX_MACHINES:
+        raise HttpError(400, "too many machines")
+    req.conn.execute(
+        "INSERT INTO machine(id, token_hash, price_zat_hour, base_url, cpus, mem_mb, gpu,"
+        " gpu_power, wallet_account, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
+        (machine_id, token_hash(token), price, url, cpus, mem, gpu, gpu_power))
+    return 201, {"machine_id": machine_id, "token": token}
+
+
+def machines_list(req):
+    rows = req.conn.execute(
+        "SELECT id, price_zat_hour, cpus, mem_mb, gpu, gpu_power, last_seen FROM machine"
+        " ORDER BY id")
+    return 200, [{"id": r["id"], "price_zat_hour": r["price_zat_hour"], "cpus": r["cpus"],
+                  "mem_mb": r["mem_mb"], "gpu": r["gpu"], "gpu_power": r["gpu_power"],
+                  "online": req.now - r["last_seen"] <= ONLINE_WINDOW} for r in rows]
+
+
+def _check_archive(body):
+    if not body.startswith(b"\x1f\x8b"):
+        raise HttpError(400, "archive must be tar.gz")
+
+
+def deploys_create(req):
+    qm, qp = req.query.get("minutes"), req.query.get("port", "8080")
+    if not (qm and _MINUTES.fullmatch(qm)) or not 1 <= int(qm) <= MAX_MINUTES:
+        raise HttpError(400, "bad minutes")
+    if not _PORT.fullmatch(qp) or not 1 <= int(qp) <= 65535:
+        raise HttpError(400, "bad port")
+    _check_archive(req.body)
+    machines = req.conn.execute("SELECT id FROM machine WHERE last_seen >= ? ORDER BY id",
+                                (req.now - ONLINE_WINDOW,)).fetchall()
+    if not machines:
+        raise HttpError(400, "no machines online")
+    deploy_id = _new_id()
+    req.conn.execute("INSERT INTO deploy(id, archive, port, created) VALUES (?, ?, ?, ?)",
+                     (deploy_id, req.body, int(qp), req.now))
+    for m in machines:
+        req.conn.execute("INSERT INTO replica(deploy_id, machine_id) VALUES (?, ?)",
+                         (deploy_id, m["id"]))
+    # Заказанные минуты хранятся в счёте без строк до тех пор, пока make_invoices не получит
+    # адреса и не заполнит строки (схема не имеет отдельного столбца).
+    req.conn.execute("INSERT INTO invoice(id, deploy_id, minutes, created, expires)"
+                     " VALUES (?, ?, ?, ?, ?)",
+                     (_new_id(), deploy_id, int(qm), req.now, req.now + INVOICE_TTL))
+    return 201, {"deploy_id": deploy_id}
+
+
+def deploys_status(req):
+    deploy_id = req.params["id"]
+    conn = req.conn
+    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+        raise HttpError(404, "not found")
+    replicas = conn.execute(
+        "SELECT r.machine_id, r.state, r.host_port, r.paid_until, r.error, m.base_url"
+        " FROM replica r JOIN machine m ON m.id = r.machine_id WHERE r.deploy_id = ?"
+        " ORDER BY r.machine_id", (deploy_id,)).fetchall()
+    inv = _last_invoice(conn, deploy_id)
+    return 200, {
+        "deploy_id": deploy_id,
+        "replicas": [{"machine_id": r["machine_id"], "state": r["state"],
+                      "url": None if r["host_port"] is None
+                      else "%s:%d" % (r["base_url"], r["host_port"]),
+                      "paid_until": r["paid_until"], "error": r["error"],
+                      "available": _available(conn, deploy_id, r)} for r in replicas],
+        "invoice": None if inv is None else _invoice_dict(conn, inv),
+    }
+
+
+def _available(conn, deploy_id, replica):
+    """Результат последней проверки (True/False) или None: проверок не было или копия не running."""
+    if replica["state"] != "running":
+        return None
+    row = conn.execute("SELECT ok FROM checks WHERE deploy_id = ? AND machine_id = ?"
+                       " ORDER BY ts DESC, rowid DESC LIMIT 1",
+                       (deploy_id, replica["machine_id"])).fetchone()
+    return None if row is None else bool(row["ok"])
+
+
+def app_redirect(req):
+    """Единый адрес: 302 на любую копию в running, у которой последняя проверка успешна."""
+    deploy_id = req.params["id"]
+    conn = req.conn
+    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+        raise HttpError(404, "not found")
+    urls = []
+    for r in conn.execute(
+            "SELECT r.machine_id, r.state, r.host_port, m.base_url FROM replica r"
+            " JOIN machine m ON m.id = r.machine_id WHERE r.deploy_id = ? AND r.state = 'running'"
+            " AND r.host_port IS NOT NULL ORDER BY r.machine_id", (deploy_id,)).fetchall():
+        url = "%s:%d/" % (r["base_url"], r["host_port"])  # только данные машины, не запроса
+        if _available(conn, deploy_id, r) and not _HEADER_BAD.search(url):
+            urls.append(url)
+    if not urls:
+        raise HttpError(503, "no replica available")
+    return 302, {}, {"Location": urls[req.now % len(urls)]}
+
+
+def deploys_report(req):
+    deploy_id = req.params["id"]
+    conn = req.conn
+    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+        raise HttpError(404, "not found")
+    inv = _last_invoice(conn, deploy_id)
+    if inv is None:
+        return 200, {"from": req.now, "to": req.now, "machines": []}
+    lines = conn.execute(
+        "SELECT l.machine_id, m.price_zat_hour FROM invoice_line l"
+        " JOIN machine m ON m.id = l.machine_id WHERE l.invoice_id = ? ORDER BY l.machine_id",
+        (inv["id"],)).fetchall()
+    machines = []
+    for l in lines:
+        _, ok = _check_counts(conn, deploy_id, l["machine_id"], inv["created"])
+        up = shares.uptime_seconds(ok)
+        machines.append({"machine_id": l["machine_id"], "available_seconds": up,
+                         "share_zat": shares.share_zat(up, l["price_zat_hour"])})
+    return 200, {"from": inv["created"], "to": req.now, "machines": machines}
+
+
+def invoices_extend(req):
+    deploy_id = req.params["id"]
+    conn = req.conn
+    data = json_body(req)
+    minutes = data.get("minutes")
+    if not _is_int(minutes, 1, MAX_MINUTES):
+        raise HttpError(400, "bad minutes")
+    if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
+        raise HttpError(404, "not found")
+    machines = _renewable_machines(conn, deploy_id, history=True)
+    if not machines:
+        raise HttpError(400, "no machines to invoice")
+    addresses = _addresses(_wallet(req), [m for m, _ in machines])
+    conn.execute("BEGIN IMMEDIATE")
+    machines = dict(_renewable_machines(conn, deploy_id, history=True))  # состояние могло смениться
+    addresses = {m: a for m, a in addresses.items() if m in machines}
+    if not addresses:
+        raise HttpError(400, "no machines to invoice")
+    invoice_id = _new_id()
+    conn.execute("INSERT INTO invoice(id, deploy_id, minutes, created, expires)"
+                 " VALUES (?, ?, ?, ?, ?)",
+                 (invoice_id, deploy_id, minutes, req.now, req.now + INVOICE_TTL))
+    _write_lines(conn, invoice_id, minutes, addresses, machines)
+    row = conn.execute("SELECT * FROM invoice WHERE id = ?", (invoice_id,)).fetchone()
+    return 201, {"invoice": _invoice_dict(conn, row)}
+
+
+def agent_jobs(req):
+    req.conn.execute("UPDATE machine SET last_seen = ? WHERE id = ?", (req.now, req.machine["id"]))
+    rows = req.conn.execute(
+        "SELECT r.deploy_id, d.port, r.state, r.paid_until FROM replica r"
+        " JOIN deploy d ON d.id = r.deploy_id WHERE r.machine_id = ? AND r.state != 'failed'"
+        " ORDER BY d.created, r.deploy_id", (req.machine["id"],))
+    return 200, [dict(r) for r in rows]
+
+
+def agent_archive(req):
+    row = req.conn.execute(
+        "SELECT d.archive FROM deploy d WHERE d.id = ? AND (EXISTS (SELECT 1 FROM replica r"
+        " WHERE r.deploy_id = d.id AND r.machine_id = ?) OR EXISTS (SELECT 1 FROM job j"
+        " WHERE j.deploy_id = d.id AND j.machine_id = ?))",
+        (req.params["id"], req.machine["id"], req.machine["id"])).fetchone()
+    if row is None:
+        raise HttpError(404, "not found")
+    return 200, bytes(row["archive"])
+
+
+def agent_replica(req):
+    data = json_body(req)
+    state, port, error = data.get("state"), data.get("host_port"), data.get("error")
+    if not isinstance(state, str) or state not in _AGENT_STATES:
+        raise HttpError(400, "bad state")
+    if port is not None and not _is_int(port, 1, 65535):
+        raise HttpError(400, "bad host_port")
+    if error is not None:
+        if not isinstance(error, str):
+            raise HttpError(400, "bad error")
+        error = error.encode("utf-8")[:4096].decode("utf-8", "ignore")
+    row = req.conn.execute("SELECT state, paid_until, host_port FROM replica"
+                           " WHERE deploy_id = ? AND machine_id = ?",
+                           (req.params["deploy_id"], req.machine["id"])).fetchone()
+    if row is None:
+        raise HttpError(404, "not found")
+    if state != row["state"]:
+        if state not in _TRANSITIONS.get(row["state"], ()):
+            raise HttpError(409, "invalid transition")
+        if state == "running" and row["paid_until"] <= req.now:
+            raise HttpError(409, "not paid")
+    req.conn.execute(
+        "UPDATE replica SET state = ?, host_port = ?, error = ? WHERE deploy_id = ? AND machine_id = ?",
+        (state, port if port is not None else row["host_port"], error,
+         req.params["deploy_id"], req.machine["id"]))
+    return 204, None
+
+
+def jobs_create(req):
+    qs = req.query.get("max_seconds", "120")
+    if not _MINUTES.fullmatch(qs) or not 1 <= int(qs) <= MAX_JOB_SECONDS:
+        raise HttpError(400, "bad max_seconds")
+    _check_archive(req.body)
+    m = req.conn.execute(
+        "SELECT id, price_zat_hour, gpu_power FROM machine WHERE gpu = 1 AND gpu_power >= 1"
+        " AND last_seen >= ? ORDER BY price_zat_hour * gpu_power, id LIMIT 1",
+        (req.now - ONLINE_WINDOW,)).fetchone()
+    if m is None:
+        raise HttpError(400, "no gpu machines online")
+    job_id = _new_id()
+    req.conn.execute("INSERT INTO deploy(id, archive, created) VALUES (?, ?, ?)",
+                     (job_id, req.body, req.now))
+    req.conn.execute(
+        "INSERT INTO job(deploy_id, machine_id, max_seconds, power, price_zat_hour, created)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (job_id, m["id"], int(qs), m["gpu_power"], m["price_zat_hour"], req.now))
+    return 201, {"job_id": job_id}
+
+
+def _job_paid(conn, job_id):
+    """(счёт, оплачен ли полностью) последнего счёта задачи."""
+    inv = _last_invoice(conn, job_id)
+    if inv is None:
+        return None, False
+    row = conn.execute("SELECT count(*), coalesce(sum(received_zat >= amount_zat), 0)"
+                       " FROM invoice_line WHERE invoice_id = ?", (inv["id"],)).fetchone()
+    return inv, row[0] > 0 and row[0] == row[1]
+
+
+def jobs_status(req):
+    job_id = req.params["id"]
+    conn = req.conn
+    j = conn.execute("SELECT * FROM job WHERE deploy_id = ?", (job_id,)).fetchone()
+    if j is None:
+        raise HttpError(404, "not found")
+    inv, paid = _job_paid(conn, job_id)
+    cost = None
+    if j["state"] == "done":
+        cost = shares.job_cost_zat(j["power"], j["seconds"], j["price_zat_hour"])
+    output = j["output"] if paid or j["state"] == "failed" else None  # результат после оплаты
+    return 200, {"job_id": job_id, "state": j["state"], "machine_id": j["machine_id"],
+                 "power": j["power"], "seconds": j["seconds"],
+                 "price_zat_hour": j["price_zat_hour"], "cost_zat": cost,
+                 "invoice": None if inv is None else _invoice_dict(conn, inv),
+                 "output": output}
+
+
+def agent_gpu_jobs(req):
+    req.conn.execute("UPDATE machine SET last_seen = ? WHERE id = ?", (req.now, req.machine["id"]))
+    rows = req.conn.execute(
+        "SELECT deploy_id AS job_id, max_seconds FROM job WHERE machine_id = ? AND state = 'queued'"
+        " ORDER BY created, deploy_id", (req.machine["id"],))
+    return 200, [dict(r) for r in rows]
+
+
+_JOB_FROM = {"running": ("queued",), "done": ("queued", "running"),
+             "failed": ("queued", "running")}
+
+
+def agent_gpu_job_report(req):
+    data = json_body(req)
+    state, seconds, output = data.get("state"), data.get("seconds"), data.get("output")
+    if not isinstance(state, str) or state not in _JOB_FROM:
+        raise HttpError(400, "bad state")
+    j = req.conn.execute("SELECT state, max_seconds FROM job WHERE deploy_id = ? AND machine_id = ?",
+                         (req.params["id"], req.machine["id"])).fetchone()
+    if j is None:
+        raise HttpError(404, "not found")
+    if j["state"] not in _JOB_FROM[state]:
+        raise HttpError(409, "invalid transition")
+    if output is not None and not isinstance(output, str):
+        raise HttpError(400, "bad output")
+    if output is not None:
+        output = output.replace("\x00", "").encode("utf-8")[:MAX_OUTPUT].decode("utf-8", "ignore")
+    if state == "done":
+        if not _is_int(seconds, 1, j["max_seconds"] + 60):
+            raise HttpError(400, "bad seconds")
+        output = output or ""
+    elif state == "failed":
+        output = output or ""
+        if not _is_int(seconds, 1, 2 ** 31):
+            seconds = None
+    if state == "running":
+        seconds, output = None, None
+    req.conn.execute("UPDATE job SET state = ?, seconds = ?, output = ? WHERE deploy_id = ?",
+                     (state, seconds, output, req.params["id"]))
+    return 204, None
+
+
+def make_job_invoices(db_path, wallet, now):
+    """Фоновый шаг: счёт задачам в done без счёта. Адрес берётся у кошелька вне транзакции;
+    сбой одной задачи не мешает остальным (повтор на следующем шаге)."""
+    conn = db.connect(db_path)
+    try:
+        pending = conn.execute(
+            "SELECT deploy_id, machine_id, power, seconds, price_zat_hour FROM job"
+            " WHERE state = 'done' AND NOT EXISTS (SELECT 1 FROM invoice i"
+            " WHERE i.deploy_id = job.deploy_id) ORDER BY created").fetchall()
+        for j in pending:
+            try:
+                amount = shares.job_cost_zat(j["power"], j["seconds"], j["price_zat_hour"])
+                address = wallet.new_address(j["machine_id"])
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if conn.execute("SELECT 1 FROM invoice WHERE deploy_id = ?",
+                                    (j["deploy_id"],)).fetchone():
+                        continue
+                    invoice_id = _new_id()
+                    conn.execute("INSERT INTO invoice(id, deploy_id, minutes, created, expires)"
+                                 " VALUES (?, ?, 1, ?, ?)",
+                                 (invoice_id, j["deploy_id"], now, now + INVOICE_TTL))
+                    conn.execute("INSERT INTO invoice_line(invoice_id, machine_id, address,"
+                                 " amount_zat) VALUES (?, ?, ?, ?)",
+                                 (invoice_id, j["machine_id"], address, amount))
+            except Exception as e:  # текст исключения не печатаем
+                print(f"job invoices: skipped {type(e).__name__}", file=sys.stderr, flush=True)
+    finally:
+        conn.close()
+
+
+def make_invoices(db_path, wallet, now):
+    """Фоновый шаг: заполнить строки счёта деплоям, у которых ни одна копия не в assigned/building
+    и есть хотя бы одна ready. Адреса берутся у кошелька вне транзакции. Копии, которые строятся
+    дольше BUILD_DEADLINE секунд, переводятся в failed. Сбой одного счёта не мешает остальным."""
+    conn = db.connect(db_path)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE replica SET state = 'failed', error = 'build timeout'"
+                " WHERE state IN ('assigned', 'building') AND deploy_id IN"
+                " (SELECT id FROM deploy WHERE ? - created > ?)", (now, BUILD_DEADLINE))
+        pending = conn.execute(
+            "SELECT i.id, i.deploy_id, i.minutes, d.created AS deploy_created FROM invoice i"
+            " JOIN deploy d ON d.id = i.deploy_id"
+            " WHERE NOT EXISTS (SELECT 1 FROM invoice_line l WHERE l.invoice_id = i.id)"
+            " AND NOT EXISTS (SELECT 1 FROM replica r WHERE r.deploy_id = i.deploy_id"
+            "                 AND r.state IN ('assigned', 'building'))"
+            " AND EXISTS (SELECT 1 FROM replica r WHERE r.deploy_id = i.deploy_id"
+            "             AND r.state = 'ready') ORDER BY i.created").fetchall()
+        for inv in pending:
+            try:
+                _invoice_one(conn, wallet, now, inv)
+            except Exception as e:  # текст исключения не печатаем
+                print(f"invoices: skipped {type(e).__name__}", file=sys.stderr, flush=True)
+    finally:
+        conn.close()
+
+
+def _invoice_one(conn, wallet, now, inv):
+    machines = _renewable_machines(conn, inv["deploy_id"])
+    addresses = {}
+    failed = False
+    for m, _ in machines:
+        try:
+            addresses[m] = wallet.new_address(m)
+        except WalletError:
+            failed = True
+    if failed and (not addresses or now - inv["deploy_created"] <= BUILD_DEADLINE):
+        # новый наблюдатель выдаёт адреса не сразу (до минуты); повтор на следующем шаге
+        print("invoices: wallet not ready, will retry", file=sys.stderr, flush=True)
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if conn.execute("SELECT 1 FROM invoice_line WHERE invoice_id = ?",
+                        (inv["id"],)).fetchone():
+            return
+        busy = conn.execute("SELECT 1 FROM replica WHERE deploy_id = ?"
+                            " AND state IN ('assigned', 'building')",
+                            (inv["deploy_id"],)).fetchone()
+        prices = dict(_renewable_machines(conn, inv["deploy_id"]))
+        addresses = {m: a for m, a in addresses.items() if m in prices}
+        if busy or not addresses:
+            return
+        conn.execute("UPDATE invoice SET created = ?, expires = ? WHERE id = ?",
+                     (now, now + INVOICE_TTL, inv["id"]))
+        _write_lines(conn, inv["id"], inv["minutes"], addresses, prices)
+
+
+def check_payments(db_path, wallet, now):
+    """Фоновый шаг: прочитать входящие платежи всех машин и зачесть их по счетам.
+    Сбой кошелька по одной машине не мешает остальным."""
+    conn = db.connect(db_path)
+    try:
+        ids = [r["id"] for r in conn.execute("SELECT id FROM machine ORDER BY id")]
+        for machine_id in ids:
+            try:
+                entries = wallet.incoming(machine_id)
+            except WalletError:
+                continue
+            try:
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    for e in entries:
+                        _credit(conn, machine_id, e, now)
+            except Exception as e:  # сбой одной машины не мешает остальным; текст не печатаем
+                print(f"payments: skipped {type(e).__name__}", file=sys.stderr, flush=True)
+    finally:
+        conn.close()
+
+
+def _credit(conn, machine_id, e, now):
+    amount = e["amount_zat"]
+    if e["confirmations"] < 0 or amount == 0:
+        return
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO payment(txid, output_index, machine_id, address, amount_zat,"
+        " memo, seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (e["txid"], e["output_index"], machine_id, e["address"], amount, e["memo"], now))
+    if cur.rowcount != 1:
+        return  # этот платёж уже учтён
+    line = conn.execute(
+        "SELECT l.invoice_id, l.amount_zat, l.received_zat, i.deploy_id FROM invoice_line l"
+        " JOIN invoice i ON i.id = l.invoice_id WHERE l.address = ? AND l.machine_id = ?",
+        (e["address"], machine_id)).fetchone()
+    if line is None or e["memo"] != line["deploy_id"]:
+        return
+    received = line["received_zat"] + amount
+    conn.execute("UPDATE invoice_line SET received_zat = ? WHERE invoice_id = ? AND machine_id = ?",
+                 (received, line["invoice_id"], machine_id))
+    rep_row = conn.execute("SELECT paid_until FROM replica WHERE deploy_id = ? AND machine_id = ?",
+                           (line["deploy_id"], machine_id)).fetchone()
+    if rep_row is None:
+        return  # разовая задача: копии нет, срок считать не для чего
+    paid_until = rep_row["paid_until"]
+    price = conn.execute("SELECT price_zat_hour FROM machine WHERE id = ?",
+                         (machine_id,)).fetchone()["price_zat_hour"]
+    if line["received_zat"] >= line["amount_zat"]:  # строка уже была оплачена: продлить на новую сумму
+        new = shares.new_paid_until(now, paid_until, amount, 1, price)
+    else:  # недоплата срок не меняет, пока сумма не набрана
+        new = shares.new_paid_until(now, paid_until, received, line["amount_zat"], price)
+    conn.execute("UPDATE replica SET paid_until = ? WHERE deploy_id = ? AND machine_id = ?",
+                 (new, line["deploy_id"], machine_id))
+
+
+HEALTH_TIMEOUT = 3  # секунд на один запрос к копии
+HEALTH_BODY = 1024  # больше байт тела не читаем
+HEALTH_DEADLINE = HEALTH_TIMEOUT + 2  # общий срок ожидания всех потоков
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # редирект не выполняется: 3xx приходит как HTTPError с кодом < 500
+
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def _http_fetch(url):
+    """True, если получен ответ HTTP с кодом < 500. Любая ошибка соединения -> False."""
+    try:
+        with _opener.open(url, timeout=HEALTH_TIMEOUT) as resp:
+            resp.read(HEALTH_BODY)
+            return resp.status < 500
+    except urllib.error.HTTPError as e:
+        e.close()
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def check_health(db_path, now, fetch=None):
+    """Фоновый шаг: проверить доступность каждой копии в running с известным host_port.
+    Запросы идут вне транзакции, параллельно; результаты пишутся одной короткой транзакцией.
+    fetch: (url) -> bool, по умолчанию настоящий GET."""
+    fetch = fetch or _http_fetch
+    conn = db.connect(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT r.deploy_id, r.machine_id, r.host_port, m.base_url FROM replica r"
+            " JOIN machine m ON m.id = r.machine_id"
+            " WHERE r.state = 'running' AND r.host_port IS NOT NULL"
+            " ORDER BY r.deploy_id, r.machine_id").fetchall()
+        targets = [(r["deploy_id"], r["machine_id"], "%s:%d/" % (r["base_url"], r["host_port"]))
+                   for r in rows if 1024 <= r["host_port"] <= 65535]
+        results = [False] * len(targets)
+
+        def probe(i, url):
+            try:
+                results[i] = bool(fetch(url))
+            except Exception:
+                results[i] = False
+
+        threads = [threading.Thread(target=probe, args=(i, t[2]), daemon=True)
+                   for i, t in enumerate(targets)]
+        for t in threads:
+            t.start()
+        deadline = time.monotonic() + HEALTH_DEADLINE
+        for i, t in enumerate(threads):
+            t.join(max(0, deadline - time.monotonic()))
+            if t.is_alive():
+                results[i] = False  # зависшая проверка считается неуспешной
+        snapshot = list(results)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for (deploy_id, machine_id, _), ok in zip(targets, snapshot):
+                conn.execute("INSERT INTO checks(deploy_id, machine_id, ts, ok) VALUES (?, ?, ?, ?)",
+                             (deploy_id, machine_id, now, int(ok)))
+    finally:
+        conn.close()
+
+
+def _background(db_path, wallet, clock):
+    last_health = None
+    while True:
+        for step in (make_invoices, make_job_invoices, check_payments):
+            try:
+                step(db_path, wallet, clock())
+            except Exception as e:  # текст исключения не печатаем: там могут быть адреса и ключи
+                print(f"background error: {step.__name__} {type(e).__name__}", file=sys.stderr)
+        now = clock()
+        if last_health is None or now - last_health >= shares.CHECK_INTERVAL_SECONDS:
+            last_health = now
+            try:
+                check_health(db_path, now)
+            except Exception as e:
+                print(f"background error: check_health {type(e).__name__}", file=sys.stderr)
+        time.sleep(LOOP_INTERVAL)
+
+
 # Номер деплоя — строго 32 hex нижнего регистра.
 _ID = r"(?P<id>[0-9a-f]{32})"
 _DEPLOY_ID = r"(?P<deploy_id>[0-9a-f]{32})"
 
 ROUTES = [
-    route("GET", r"/machines", not_implemented),
-    route("POST", r"/machines", not_implemented, write=False),  # кошелёк: см. докстринг модуля
-    route("POST", r"/deploys", not_implemented, max_body=DEPLOY_BODY),
-    route("GET", rf"/deploys/{_ID}", not_implemented),
-    route("POST", rf"/deploys/{_ID}/invoices", not_implemented, write=False),  # кошелёк
-    route("GET", rf"/deploys/{_ID}/report", not_implemented),
-    route("GET", r"/agent/jobs", not_implemented, auth=True, write=True),  # last_seen
-    route("GET", rf"/agent/deploys/{_ID}/archive", not_implemented, auth=True),
-    route("POST", rf"/agent/replicas/{_DEPLOY_ID}", not_implemented, auth=True),
+    route("GET", r"/machines", machines_list),
+    route("POST", r"/machines", machines_register, write=False),  # кошелёк: см. докстринг модуля
+    route("POST", r"/deploys", deploys_create, max_body=DEPLOY_BODY),
+    route("GET", rf"/deploys/{_ID}", deploys_status),
+    route("POST", rf"/deploys/{_ID}/invoices", invoices_extend, write=False),  # кошелёк
+    route("GET", rf"/deploys/{_ID}/report", deploys_report),
+    route("GET", rf"/app/{_ID}", app_redirect),
+    route("POST", r"/jobs", jobs_create, max_body=DEPLOY_BODY),
+    route("GET", rf"/jobs/{_ID}", jobs_status),
+    route("GET", r"/agent/gpu-jobs", agent_gpu_jobs, auth=True, write=True),  # last_seen
+    route("POST", rf"/agent/gpu-jobs/{_ID}", agent_gpu_job_report, auth=True,
+          max_body=REPORT_BODY),
+    route("GET", r"/agent/jobs", agent_jobs, auth=True, write=True),  # last_seen
+    route("GET", rf"/agent/deploys/{_ID}/archive", agent_archive, auth=True),
+    route("POST", rf"/agent/replicas/{_DEPLOY_ID}", agent_replica, auth=True),
 ]
 
 _BEARER = re.compile(r"Bearer ([A-Za-z0-9_\-]{1,128})")
@@ -160,8 +828,10 @@ class Handler(BaseHTTPRequestHandler):
     def send_error(self, code, message=None, explain=None):
         self._send(code, *_encode(code, {"error": "bad request" if code < 500 else "server error"}))
 
-    def _send(self, code, ctype, payload):
+    def _send(self, code, ctype, payload, headers=None):
         self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         if ctype:
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(payload)))
@@ -285,11 +955,12 @@ class Handler(BaseHTTPRequestHandler):
             req = Request(conn, m.groupdict(), query, body, machine, self.server.settings,
                           self.server.clock())
             with conn:
-                code, result = hit.handler(req)
+                code, result, *extra = hit.handler(req)
+                headers = extra[0] if extra else None
                 ctype, payload = _encode(code, result)
         finally:
             conn.close()
-        self._send(code, ctype, payload)
+        self._send(code, ctype, payload, headers)
 
     def _machine(self, conn):
         m = _BEARER.fullmatch(self.headers.get("Authorization", ""))
@@ -329,7 +1000,7 @@ class Server(ThreadingHTTPServer):
         print(f"connection error: {sys.exc_info()[0].__name__}", file=sys.stderr)
 
 
-def make_server(db_path, host, port, wallet_url):
+def make_server(db_path, host, port, wallet_url, register_secret=None):
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -339,6 +1010,8 @@ def make_server(db_path, host, port, wallet_url):
     server = Server((host, port), Handler)
     server.db_path = db_path
     server.settings = {"wallet_url": wallet_url}
+    if register_secret:
+        server.settings["register_secret"] = register_secret
     return server
 
 
@@ -349,10 +1022,17 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--wallet", default=os.environ.get("ZHOST_WALLET"),
                    help="адрес HTTP-интерфейса кошелька (или переменная ZHOST_WALLET)")
+    p.add_argument("--register-secret", default=os.environ.get("ZHOST_REGISTER_SECRET"),
+                   help="секрет регистрации машин (или переменная ZHOST_REGISTER_SECRET)")
     args = p.parse_args(argv)
     if not args.wallet:
         p.error("--wallet or ZHOST_WALLET is required")
-    server = make_server(args.db, args.host, args.port, args.wallet)
+    if not args.register_secret:
+        print("warning: machine registration is open (set ZHOST_REGISTER_SECRET)",
+              file=sys.stderr, flush=True)
+    server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None)
+    threading.Thread(target=_background, args=(args.db, Wallet(args.wallet), server.clock),
+                     daemon=True).start()
     print(f"listening on {args.host}:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

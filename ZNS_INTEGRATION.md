@@ -2,8 +2,10 @@
 
 Записка для слияния с `main`. Это часть B из задачи про Zingo: zhost отдаёт счёт ссылкой
 ZIP-321, а машина может привязать ZNS-имя владельца, чтобы кошелёк заказчика (Zingo)
-проверил, кому он платит. Часть A (изменения в самом Zingo PC) делается в форке
-`zingo-pc`, не здесь.
+проверил, кому он платит.
+
+**Часть A** (изменения в самом Zingo PC) лежит патчем в папке [`zingo/`](zingo/README.md):
+там же написано, как применить его к `zingo-pc` и проверить тестами. Код zhost патч не трогает.
 
 ## Что получилось
 
@@ -91,6 +93,7 @@ python3 -m zhost.cli status <deploy_id>             # после оплаты в
 | `tests/test_db.py` | три проверки схемы под новое правило уникальности адреса |
 | `specs/.../contracts/http-api.md`, `cli.md`, `data-model.md` | разделы в конце файлов |
 | `README.md` | раздел «ZNS names and payment links for Zingo», строки в «Who sees what», утечка «A ZNS name trades unlinkability…», ограничения |
+| `zingo/README.md`, `zingo/0001-…patch` | часть A: патч для Zingo PC и инструкция, как его применить и проверить |
 
 ## Тесты
 

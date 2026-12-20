@@ -19,6 +19,16 @@ bytes -> application/gzip, код 204 -> без тела. Третий элем�
 сначала вызовы кошелька, потом req.conn.execute("BEGIN IMMEDIATE") и запись; коммит или откат
 каркас сделает сам. Всё прочитанное из базы до BEGIN IMMEDIATE перечитать после него.
 
+Режим «машина сама следит за своим кошельком» (machine.self_wallet = 1, регистрация без
+viewing_key, явное "self_wallet": true, только при заданном секрете регистрации).
+Сервис не хранит ключа такой машины и не обращается к кошельку по ней: агент
+сам присылает свежие адреса (POST /agent/addresses, пул pay_address) и свои входящие платежи
+(POST /agent/payments). Модель доверия: такая машина может солгать только в ущерб себе -
+выдуманный платёж лишь заставит её работать бесплатно. Зачёт идёт той же функцией, что и для
+машин с ключом, и только по строкам счёта этой же машины; чужую строку отчёт не оплатит.
+Номер транзакции в таблице payment получает приставку машины, чтобы отчёт одной машины не
+занял (txid, output_index), под которым придёт настоящий платёж другой.
+
 FR-024: IP-адреса не пишутся. Журнал http.server отключён, client_address и заголовки
 прокси не читаются; в stderr при 500 попадают только класс исключения, шаблон пути и кадры
 стека (файл:строка функция), без текста исключения.
@@ -42,7 +52,7 @@ from typing import NamedTuple
 from urllib.parse import parse_qs
 
 from zhost import db, shares
-from zhost.wallet import Wallet, WalletError
+from zhost.wallet import MAX_ZAT, Wallet, WalletError, _is_shielded
 
 SMALL_BODY = 64 * 1024
 REPORT_BODY = 1024 * 1024  # отчёт агента о задаче: результат до 64 КБ, в JSON до 6x
@@ -123,6 +133,14 @@ ONLINE_WINDOW = 30  # машина «в сети», если опрос не с�
 MAX_MINUTES = 10080
 MAX_PRICE = 1_000_000_000_000  # затоши в час (10 000 ZEC); сумма строки остаётся ниже потолка схемы
 MAX_MACHINES = 64
+POOL_WANT = 8  # столько свободных адресов агент с собственным кошельком держит в запасе
+POOL_MAX = 64  # больше свободных адресов на машину сервис не принимает
+MAX_ADDRESSES = 16  # адресов в одном запросе
+MAX_PAYMENTS = 200  # платежей в одном отчёте
+MAX_ADDRESS_LEN = 512  # как в схеме
+MAX_MEMO = 512
+MAX_PAYMENTS_PER_ADDRESS = 64  # платежей одной машины на один адрес, которые сервис хранит
+_TXID = re.compile(r"[0-9a-fA-F]{64}")
 MAX_JOB_SECONDS = 300
 MAX_OUTPUT = 65536  # байт результата задачи
 BUILD_DEADLINE = 900  # секунд на сборку, потом копия assigned/building считается failed
@@ -156,11 +174,27 @@ def _new_id():
 
 
 def _addresses(wallet, machine_ids):
-    """Новые адреса машин {machine_id: address}; вызывать вне транзакции."""
+    """Новые адреса машин с ключом {machine_id: address}; вызывать вне транзакции."""
     try:
         return {m: wallet.new_address(m) for m in machine_ids}
     except WalletError:
         raise HttpError(503, "wallet unavailable") from None
+
+
+def _self_wallet_ids(conn):
+    """Номера машин, которые сами следят за своим кошельком."""
+    return {r["id"] for r in conn.execute("SELECT id FROM machine WHERE self_wallet = 1")}
+
+
+def _take_pool_address(conn, machine_id):
+    """Самый старый свободный адрес пула машины, помеченный занятым, или None. Вызывать в
+    транзакции, в которой тут же пишется строка счёта: откат вернёт адрес в пул."""
+    row = conn.execute("SELECT address FROM pay_address WHERE machine_id = ? AND used = 0"
+                       " ORDER BY created, rowid LIMIT 1", (machine_id,)).fetchone()
+    if row is None:
+        return None
+    conn.execute("UPDATE pay_address SET used = 1 WHERE address = ?", (row["address"],))
+    return row["address"]
 
 
 def _last_invoice(conn, deploy_id):
@@ -228,6 +262,11 @@ def machines_register(req):
         if not isinstance(given, str) or not hmac.compare_digest(
                 given.encode("utf-8"), expected.encode("utf-8")):
             raise HttpError(403, "forbidden")
+    own_wallet = data.get("self_wallet")
+    if own_wallet is not None and type(own_wallet) is not bool:
+        raise HttpError(400, "bad self_wallet")
+    if own_wallet and not expected:
+        raise HttpError(403, "forbidden")  # без секрета регистрация без ключа не открывается
     price, url, vk = data.get("price_zat_hour"), data.get("base_url"), data.get("viewing_key")
     cpus, mem, gpu = data.get("cpus"), data.get("mem_mb"), data.get("gpu", 0)
     gpu_power = data.get("gpu_power")
@@ -247,23 +286,28 @@ def machines_register(req):
         gpu_power = 1
     elif not _is_int(gpu_power, 1, 1024):
         raise HttpError(400, "bad gpu_power")
-    if not (isinstance(vk, str) and 1 <= len(vk) <= 2048):
+    self_wallet = bool(own_wallet)  # явно: "self_wallet": true и без viewing_key
+    if self_wallet:
+        if vk is not None:
+            raise HttpError(400, "bad viewing_key")
+    elif not (isinstance(vk, str) and 1 <= len(vk) <= 2048):
         raise HttpError(400, "bad viewing_key")
     if req.conn.execute("SELECT count(*) FROM machine").fetchone()[0] >= MAX_MACHINES:
         raise HttpError(400, "too many machines")
     machine_id = _new_id()
-    try:
-        _wallet(req).create_watch_account(machine_id, vk)
-    except WalletError:
-        raise HttpError(503, "wallet unavailable") from None
+    if not self_wallet:
+        try:
+            _wallet(req).create_watch_account(machine_id, vk)
+        except WalletError:
+            raise HttpError(503, "wallet unavailable") from None
     token = new_token()
     req.conn.execute("BEGIN IMMEDIATE")
     if req.conn.execute("SELECT count(*) FROM machine").fetchone()[0] >= MAX_MACHINES:
         raise HttpError(400, "too many machines")
     req.conn.execute(
         "INSERT INTO machine(id, token_hash, price_zat_hour, base_url, cpus, mem_mb, gpu,"
-        " gpu_power, wallet_account, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
-        (machine_id, token_hash(token), price, url, cpus, mem, gpu, gpu_power))
+        " gpu_power, wallet_account, self_wallet, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0)",
+        (machine_id, token_hash(token), price, url, cpus, mem, gpu, gpu_power, int(self_wallet)))
     return 201, {"machine_id": machine_id, "token": token}
 
 
@@ -389,10 +433,18 @@ def invoices_extend(req):
     machines = _renewable_machines(conn, deploy_id, history=True)
     if not machines:
         raise HttpError(400, "no machines to invoice")
-    addresses = _addresses(_wallet(req), [m for m, _ in machines])
+    own = _self_wallet_ids(conn)
+    addresses = _addresses(_wallet(req), [m for m, _ in machines if m not in own])
     conn.execute("BEGIN IMMEDIATE")
     machines = dict(_renewable_machines(conn, deploy_id, history=True))  # состояние могло смениться
     addresses = {m: a for m, a in addresses.items() if m in machines}
+    for m in sorted(machines):
+        if m in own:  # пустой пул: машина просто остаётся без строки в этом счёте
+            address = _take_pool_address(conn, m)
+            if address is not None:
+                addresses[m] = address
+    if not addresses and any(m in own for m in machines):
+        raise HttpError(503, "wallet unavailable")  # ни у одной машины нет адреса
     if not addresses:
         raise HttpError(400, "no machines to invoice")
     invoice_id = _new_id()
@@ -410,7 +462,81 @@ def agent_jobs(req):
         "SELECT r.deploy_id, d.port, r.state, r.paid_until FROM replica r"
         " JOIN deploy d ON d.id = r.deploy_id WHERE r.machine_id = ? AND r.state != 'failed'"
         " ORDER BY d.created, r.deploy_id", (req.machine["id"],))
-    return 200, [dict(r) for r in rows]
+    jobs = [dict(r) for r in rows]
+    if not req.machine["self_wallet"]:
+        return 200, jobs  # машина с ключом получает прежний ответ: список
+    free = req.conn.execute("SELECT count(*) FROM pay_address WHERE machine_id = ? AND used = 0",
+                            (req.machine["id"],)).fetchone()[0]
+    return 200, {"jobs": jobs, "need_addresses": max(0, POOL_WANT - free)}
+
+
+def _shielded_address(value):
+    return (isinstance(value, str) and len(value) <= MAX_ADDRESS_LEN and _is_shielded(value))
+
+
+def _own_wallet_machine(req):
+    if not req.machine["self_wallet"]:
+        raise HttpError(409, "machine uses a viewing key")
+    return req.machine["id"]
+
+
+def agent_addresses(req):
+    machine_id = _own_wallet_machine(req)
+    items = json_body(req).get("addresses")
+    if not (isinstance(items, list) and 1 <= len(items) <= MAX_ADDRESSES
+            and all(_shielded_address(a) for a in items)):
+        raise HttpError(400, "bad addresses")
+    free = req.conn.execute("SELECT count(*) FROM pay_address WHERE machine_id = ? AND used = 0",
+                            (machine_id,)).fetchone()[0]
+    accepted = 0
+    for address in dict.fromkeys(items):
+        if free + accepted >= POOL_MAX:
+            break
+        # чужой адрес не переназначается; адрес, уже стоящий в счёте, в пул не берётся
+        accepted += req.conn.execute(
+            "INSERT OR IGNORE INTO pay_address(address, machine_id, used, created)"
+            " SELECT ?, ?, 0, ? WHERE NOT EXISTS (SELECT 1 FROM invoice_line WHERE address = ?)",
+            (address, machine_id, req.now, address)).rowcount
+    return 200, {"accepted": accepted}
+
+
+def _payment_entry(item, machine_id):
+    """Запись отчёта агента в виде, который понимает _credit; ошибка формата -> HttpError 400."""
+    if not (isinstance(item, dict) and isinstance(item.get("txid"), str)
+            and _TXID.fullmatch(item["txid"]) and _is_int(item.get("vout"), 0, 2 ** 31 - 1)
+            and _shielded_address(item.get("address"))
+            and _is_int(item.get("amount_zat"), 1, MAX_ZAT)):
+        raise HttpError(400, "bad payments")
+    memo = item.get("memo")
+    if memo is not None and not (isinstance(memo, str)
+                                 and len(memo.encode("utf-8", "replace")) <= MAX_MEMO):
+        raise HttpError(400, "bad payments")
+    return {"txid": machine_id + ":" + item["txid"].lower(), "output_index": item["vout"],
+            "address": item["address"], "amount_zat": item["amount_zat"], "memo": memo,
+            "confirmations": 0}
+
+
+def agent_payments(req):
+    machine_id = _own_wallet_machine(req)
+    items = json_body(req).get("payments")
+    if not (isinstance(items, list) and len(items) <= MAX_PAYMENTS):
+        raise HttpError(400, "bad payments")
+    entries = [_payment_entry(i, machine_id) for i in items]
+    stored = 0
+    for e in entries:
+        # сохраняются только платежи на адреса строк счёта этой машины, не больше
+        # MAX_PAYMENTS_PER_ADDRESS на адрес; остальное (мусор) отбрасывается
+        if req.conn.execute("SELECT 1 FROM invoice_line WHERE address = ? AND machine_id = ?",
+                            (e["address"], machine_id)).fetchone() is None:
+            continue
+        n = req.conn.execute("SELECT count(*) FROM payment WHERE machine_id = ? AND address = ?",
+                             (machine_id, e["address"])).fetchone()[0]
+        if n >= MAX_PAYMENTS_PER_ADDRESS:
+            continue
+        credit_entries(req.conn, machine_id, [e], req.now)
+        stored += req.conn.execute("SELECT count(*) FROM payment WHERE machine_id = ?"
+                                   " AND address = ?", (machine_id, e["address"])).fetchone()[0] - n
+    return 200, {"credited": stored}
 
 
 def agent_archive(req):
@@ -549,18 +675,25 @@ def make_job_invoices(db_path, wallet, now):
     conn = db.connect(db_path)
     try:
         pending = conn.execute(
-            "SELECT deploy_id, machine_id, power, seconds, price_zat_hour FROM job"
+            "SELECT deploy_id, machine_id, power, seconds, price_zat_hour,"
+            " (SELECT self_wallet FROM machine WHERE id = job.machine_id) AS self_wallet FROM job"
             " WHERE state = 'done' AND NOT EXISTS (SELECT 1 FROM invoice i"
             " WHERE i.deploy_id = job.deploy_id) ORDER BY created").fetchall()
         for j in pending:
             try:
                 amount = shares.job_cost_zat(j["power"], j["seconds"], j["price_zat_hour"])
-                address = wallet.new_address(j["machine_id"])
+                address = None if j["self_wallet"] else wallet.new_address(j["machine_id"])
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
                     if conn.execute("SELECT 1 FROM invoice WHERE deploy_id = ?",
                                     (j["deploy_id"],)).fetchone():
                         continue
+                    if j["self_wallet"]:
+                        address = _take_pool_address(conn, j["machine_id"])
+                        if address is None:
+                            print("job invoices: no address in pool, will retry",
+                                  file=sys.stderr, flush=True)
+                            continue
                     invoice_id = _new_id()
                     conn.execute("INSERT INTO invoice(id, deploy_id, minutes, created, expires)"
                                  " VALUES (?, ?, 1, ?, ?)",
@@ -605,17 +738,16 @@ def make_invoices(db_path, wallet, now):
 
 def _invoice_one(conn, wallet, now, inv):
     machines = _renewable_machines(conn, inv["deploy_id"])
+    own = _self_wallet_ids(conn)
     addresses = {}
     failed = False
     for m, _ in machines:
+        if m in own:
+            continue  # адрес из пула берётся в транзакции
         try:
             addresses[m] = wallet.new_address(m)
         except WalletError:
             failed = True
-    if failed and (not addresses or now - inv["deploy_created"] <= BUILD_DEADLINE):
-        # новый наблюдатель выдаёт адреса не сразу (до минуты); повтор на следующем шаге
-        print("invoices: wallet not ready, will retry", file=sys.stderr, flush=True)
-        return
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         if conn.execute("SELECT 1 FROM invoice_line WHERE invoice_id = ?",
@@ -626,7 +758,18 @@ def _invoice_one(conn, wallet, now, inv):
                             (inv["deploy_id"],)).fetchone()
         prices = dict(_renewable_machines(conn, inv["deploy_id"]))
         addresses = {m: a for m, a in addresses.items() if m in prices}
+        if failed and (not addresses or now - inv["deploy_created"] <= BUILD_DEADLINE):
+            # новый наблюдатель выдаёт адреса не сразу (до минуты); повтор на следующем шаге
+            print("invoices: wallet not ready, will retry", file=sys.stderr, flush=True)
+            return
+        for m in sorted(prices):
+            if m in own:  # пустой пул: машина остаётся без строки в этом счёте
+                address = _take_pool_address(conn, m)
+                if address is not None:
+                    addresses[m] = address
         if busy or not addresses:
+            if not busy:
+                print("invoices: no address available, will retry", file=sys.stderr, flush=True)
             return
         conn.execute("UPDATE invoice SET created = ?, expires = ? WHERE id = ?",
                      (now, now + INVOICE_TTL, inv["id"]))
@@ -638,7 +781,8 @@ def check_payments(db_path, wallet, now):
     Сбой кошелька по одной машине не мешает остальным."""
     conn = db.connect(db_path)
     try:
-        ids = [r["id"] for r in conn.execute("SELECT id FROM machine ORDER BY id")]
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM machine WHERE self_wallet = 0 ORDER BY id")]  # остальные присылают сами
         for machine_id in ids:
             try:
                 entries = wallet.incoming(machine_id)
@@ -647,12 +791,18 @@ def check_payments(db_path, wallet, now):
             try:
                 with conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    for e in entries:
-                        _credit(conn, machine_id, e, now)
+                    credit_entries(conn, machine_id, entries, now)
             except Exception as e:  # сбой одной машины не мешает остальным; текст не печатаем
                 print(f"payments: skipped {type(e).__name__}", file=sys.stderr, flush=True)
     finally:
         conn.close()
+
+
+def credit_entries(conn, machine_id, entries, now):
+    """Зачесть входящие платежи одной машины по её строкам счёта. Внутри транзакции; повтор
+    записи безвреден. Общий путь для кошелька сервиса и для отчёта агента."""
+    for e in entries:
+        _credit(conn, machine_id, e, now)
 
 
 def _credit(conn, machine_id, e, now):
@@ -792,6 +942,8 @@ ROUTES = [
     route("POST", rf"/agent/gpu-jobs/{_ID}", agent_gpu_job_report, auth=True,
           max_body=REPORT_BODY),
     route("GET", r"/agent/jobs", agent_jobs, auth=True, write=True),  # last_seen
+    route("POST", r"/agent/addresses", agent_addresses, auth=True),
+    route("POST", r"/agent/payments", agent_payments, auth=True, max_body=REPORT_BODY),
     route("GET", rf"/agent/deploys/{_ID}/archive", agent_archive, auth=True),
     route("POST", rf"/agent/replicas/{_DEPLOY_ID}", agent_replica, auth=True),
 ]

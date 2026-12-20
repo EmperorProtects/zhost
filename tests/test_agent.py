@@ -621,5 +621,181 @@ class RunJob(AgentCase):
         self.assertIsNone(a._job_thread)
 
 
+class FakeOwnerWallet:
+    def __init__(self):
+        self.n = 0
+        self.entries = []
+        self.fail = False
+
+    def new_address(self, name):
+        if self.fail:
+            raise RuntimeError("secret-wallet-text")
+        self.n += 1
+        return "u1own%d" % self.n
+
+    def incoming(self, name):
+        if self.fail:
+            raise RuntimeError("secret-wallet-text")
+        return list(self.entries)
+
+    def add(self, i, amount=100, conf=1, address="u1own1", memo=D, vout=0):
+        self.entries.append({"txid": "%064x" % i, "output_index": vout, "address": address,
+                             "amount_zat": amount, "memo": memo, "confirmations": conf})
+
+
+class SelfWallet(AgentCase):
+    def setUp(self):
+        super().setUp()
+        self.owner = FakeOwnerWallet()
+        os.environ["ZHOST_SERVICE"] = self.svc.url
+        self.addCleanup(os.environ.pop, "ZHOST_SERVICE", None)
+
+    def make(self, need=0):
+        a = self.agent()
+        a.wallet = self.owner
+        a.state["self_wallet"] = True
+        a.state["issued_addresses"] = ["u1own1"]
+        self.svc.jobs = {"jobs": [], "need_addresses": need}
+        return a
+
+    def sent(self, kind):
+        return [b for k, b in self.svc.reports if k == kind]
+
+    def register(self, *extra, env=None):
+        out, err = io.StringIO(), io.StringIO()
+        for k in ("ZHOST_AGENT_WALLET", "ZHOST_AGENT_WALLET_NAME"):
+            os.environ.pop(k, None)
+        for k, v in (env or {}).items():
+            os.environ[k] = v
+            self.addCleanup(os.environ.pop, k, None)
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ag.main(["register", "--price-zat-hour", "1", "--base-url", "http://h:1",
+                          "--state", self.state, *extra])
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_register_without_key_file_uses_env(self):
+        rc, shown = self.register(env={"ZHOST_AGENT_WALLET": "http://user:pass-secret@127.0.0.1:1"})
+        self.assertEqual(rc, 0)
+        self.assertNotIn("viewing_key", self.svc.registered)
+        self.assertIs(self.svc.registered["self_wallet"], True)
+        self.assertNotIn("pass-secret", shown)
+        with open(self.state) as f:
+            st = json.load(f)
+        self.assertEqual((st["token"], st["self_wallet"]), (TOKEN, True))
+
+    def test_register_with_neither_fails(self):
+        rc, shown = self.register()
+        self.assertNotEqual(rc, 0)
+        self.assertIsNone(self.svc.registered)
+        self.assertIn("ZHOST_AGENT_WALLET", shown)
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_register_with_key_file_is_not_self_wallet(self):
+        kf = os.path.join(self.tmp.name, "vk")
+        with open(kf, "w") as f:
+            f.write("zxviewKEY\n")
+        rc, _ = self.register("--viewing-key-file", kf)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.svc.registered["viewing_key"], "zxviewKEY")
+        with open(self.state) as f:
+            self.assertNotIn("self_wallet", json.load(f))
+
+    def test_step_tops_up_addresses_and_reports_payments(self):
+        a = self.make(need=3)
+        self.owner.add(1, address="u1own1")
+        self.owner.add(2, amount=5, vout=1)
+        self.owner.add(3, conf=-1)            # конфликтующая
+        self.owner.add(4, amount=0)           # пустая
+        self.owner.add(5, address="t1transparent")
+        a.step(NOW)
+        self.assertEqual(self.sent("addresses"), [{"addresses": ["u1own1", "u1own2", "u1own3"]}])
+        self.assertEqual(a.state["issued_addresses"], ["u1own1", "u1own1", "u1own2", "u1own3"])
+        self.assertEqual(self.sent("payments"), [{"payments": [
+            {"txid": "%064x" % 1, "vout": 0, "address": "u1own1", "amount_zat": 100, "memo": D},
+            {"txid": "%064x" % 2, "vout": 1, "address": "u1own1", "amount_zat": 5, "memo": D}]}])
+        a.step(NOW + 5)  # подтверждённое не отправляется повторно
+        self.assertEqual(len(self.sent("payments")), 1)
+
+    def test_only_issued_addresses_are_reported_and_list_survives_reload(self):
+        a = self.make(need=2)
+        a.state["issued_addresses"] = []
+        self.owner.add(1, address="u1foreign")
+        self.owner.add(2, address="u1own1")  # будет выдан первым
+        a.step(NOW)
+        self.assertEqual([p["address"] for b in self.sent("payments") for p in b["payments"]],
+                         ["u1own1"])
+        b = self.agent()  # перезагрузка из файла состояния
+        self.assertEqual(b.state["issued_addresses"], ["u1own1", "u1own2"])
+
+    def test_issued_saved_before_post_and_capped(self):
+        a = self.make(need=2)
+        a.state["issued_addresses"] = ["u1old%d" % i for i in range(ag.MAX_ISSUED)]
+        a.service = "http://127.0.0.1:1"  # отправка не удастся
+        with contextlib.redirect_stdout(io.StringIO()):
+            a.wallet_step(2)
+        b = self.agent()
+        self.assertEqual(len(b.state["issued_addresses"]), ag.MAX_ISSUED)
+        self.assertEqual(b.state["issued_addresses"][-2:], ["u1own1", "u1own2"])
+
+    def test_top_up_is_capped_and_skipped_when_zero(self):
+        a = self.make(need=0)
+        a.step(NOW)
+        self.assertEqual(self.sent("addresses"), [])
+        self.svc.jobs["need_addresses"] = 50
+        a.step(NOW + 5)
+        self.assertEqual(len(self.sent("addresses")[0]["addresses"]), 16)
+
+    def test_payments_sent_in_chunks_of_200(self):
+        a = self.make()
+        for i in range(1, 451):
+            self.owner.add(i)
+        a.step(NOW)
+        self.assertEqual([len(b["payments"]) for b in self.sent("payments")], [200, 200, 50])
+
+    def test_restart_resends_everything(self):
+        a = self.make()
+        self.owner.add(1)
+        a.step(NOW)
+        b = self.make()
+        b.step(NOW + 5)
+        self.assertEqual(len(self.sent("payments")), 2)
+
+    def test_wallet_error_does_not_stop_step(self):
+        a = self.make(need=2)
+        self.svc.jobs["jobs"] = [{"deploy_id": D, "port": 8080, "state": "assigned",
+                                  "paid_until": NOW + 100}]
+        self.owner.fail = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            a.step(NOW)
+        self.assertIn("wallet sync error RuntimeError", out.getvalue())
+        self.assertNotIn("secret-wallet-text", out.getvalue())
+        self.assertIn("running " + D, out.getvalue())  # контейнер обработан
+
+    def test_network_error_does_not_raise(self):
+        a = self.make(need=1)
+        self.owner.add(1)
+        a.service = "http://127.0.0.1:1"
+        with contextlib.redirect_stdout(io.StringIO()):
+            a.wallet_step(1)  # сервис недоступен: только строка в журнале
+
+    def test_deadline_enforced_before_any_wallet_call(self):
+        a = self.make()
+        a.state["replicas"] = {D: NOW - 1}
+        self.docker.running = {D}
+        order = []
+        a.wallet_step = lambda need: order.append("wallet")
+        orig = a.enforce
+        a.enforce = lambda *x, **k: (order.append("enforce"), orig(*x, **k))[1]
+        a.step(NOW)
+        self.assertEqual(order[0], "enforce")
+
+    def test_viewing_key_machine_list_answer_still_works(self):
+        a = self.agent()
+        self.job("assigned", NOW + 100)
+        a.step(NOW)
+        self.assertEqual(self.sent("addresses"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,13 @@
 Чужой код запускается только в контейнере с лимитами и без привилегий (docker_run_args).
 Срок оплаты каждой копии хранится в файле состояния агента и соблюдается по его часам,
 даже когда сервис недоступен. Токен и ключ просмотра нигде не печатаются.
+
+Режим собственного кошелька (регистрация без ключа просмотра): сервис не знает ключа машины,
+поэтому агент берёт свежие адреса у кошелька владельца (ZHOST_AGENT_WALLET, адрес может
+содержать пароль и не печатается) и сам присылает сервису свои входящие платежи. Агент может
+солгать только в ущерб себе: выдуманный платёж лишь заставит его работать бесплатно.
+Сообщаются только платежи на адреса, выданные самим агентом (issued_addresses в файле
+состояния): остальная история кошелька владельца сервису не уходит.
 """
 import argparse
 import json
@@ -18,6 +25,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from zhost.wallet import Wallet, _is_shielded
+
 DEFAULT_STATE = os.path.join("var", "agent.json")
 POLL_SECONDS = 5
 HTTP_TIMEOUT = 10
@@ -30,6 +39,10 @@ _ID = re.compile(r"[0-9a-f]{32}\Z")
 MAX_OUTPUT = 65536  # байт результата задачи
 NVIDIA_SMI = ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"]
 _CONTAINER = re.compile(r"zhost-([0-9a-f]{32})\Z")  # имя контейнера и образа
+MAX_NEW_ADDRESSES = 16  # адресов за один запрос
+PAYMENT_CHUNK = 200  # платежей в одном отчёте
+MAX_ADDRESS = 512
+MAX_ISSUED = 2000  # сколько последних выданных адресов помнить
 
 
 class AgentError(Exception):
@@ -142,8 +155,11 @@ def log(msg):
 
 class Agent:
     def __init__(self, state_path=DEFAULT_STATE, service=None, docker="docker",
-                 runner=subprocess.run, mono=time.monotonic):
+                 runner=subprocess.run, mono=time.monotonic, wallet=None, wallet_name="owner"):
         self.mono = mono
+        self.wallet = wallet  # кошелёк владельца, только в режиме собственного кошелька
+        self.wallet_name = wallet_name
+        self._acked = set()  # (txid, vout) платежей, о которых сервис уже подтвердил приём
         self.state_path = state_path
         self.service = (service or "").rstrip("/")
         self.docker = docker
@@ -161,6 +177,9 @@ class Agent:
             return {"replicas": {}, "ports": {}}
         if not isinstance(st, dict):
             return {"replicas": {}, "ports": {}}
+        issued = st.get("issued_addresses")
+        st["issued_addresses"] = [a for a in (issued if isinstance(issued, list) else [])
+                                  if isinstance(a, str)][-MAX_ISSUED:]
         reps = st.get("replicas")
         st["replicas"] = {k: v for k, v in (reps.items() if isinstance(reps, dict) else [])
                           if isinstance(k, str) and _ID.match(k)
@@ -215,7 +234,11 @@ class Agent:
                  gpu_power=0):
         body = {"price_zat_hour": price_zat_hour, "base_url": base_url, "cpus": cpus,
                 "mem_mb": mem_mb, "gpu": bool(gpu), "gpu_power": gpu_power if gpu else 0,
-                "viewing_key": viewing_key}
+                }
+        if viewing_key is None:
+            body["self_wallet"] = True
+        else:
+            body["viewing_key"] = viewing_key
         if secret:
             body["secret"] = secret
         res = self._json("POST", "/machines", body, auth=False)
@@ -223,6 +246,10 @@ class Agent:
             raise AgentError("bad register response")
         self.state["machine_id"] = res["machine_id"]
         self.state["token"] = res["token"]
+        if viewing_key is None:
+            self.state["self_wallet"] = True
+        else:
+            self.state.pop("self_wallet", None)
         self._save()
         return res["machine_id"]
 
@@ -308,6 +335,49 @@ class Agent:
         self._save()
         self.report(deploy_id, "running", host_port=host_port)
         log("running %s port %d" % (deploy_id, host_port))
+
+    # --- собственный кошелёк владельца ---
+
+    def wallet_step(self, need):
+        """Пополнить пул адресов и сообщить сервису о входящих платежах. Сбой кошелька или сети
+        не мешает остальному: печатается только имя класса исключения."""
+        if self.wallet is None or not self.state.get("self_wallet"):
+            return
+        for part in (lambda: self._top_up(need), self._report_payments):
+            try:
+                part()
+            except Exception as e:
+                log("wallet sync error " + type(e).__name__)
+
+    def _top_up(self, need):
+        if isinstance(need, bool) or not isinstance(need, int) or need <= 0:
+            return
+        addresses = []
+        try:
+            for _ in range(min(need, MAX_NEW_ADDRESSES)):
+                addresses.append(self.wallet.new_address(self.wallet_name))
+        finally:
+            if addresses:  # запомнить до отправки: платёж на забытый адрес не был бы сообщён
+                issued = self.state.get("issued_addresses", []) + addresses
+                self.state["issued_addresses"] = issued[-MAX_ISSUED:]
+                self._save()
+        self._json("POST", "/agent/addresses", {"addresses": addresses})
+
+    def _report_payments(self):
+        todo = []
+        issued = set(self.state.get("issued_addresses", []))  # чужие платежи владельца не уходят
+        for e in self.wallet.incoming(self.wallet_name):
+            key = (e["txid"], e["output_index"])
+            if (key in self._acked or e["address"] not in issued or e["confirmations"] < 0 or e["amount_zat"] < 1
+                    or len(e["address"]) > MAX_ADDRESS or not _is_shielded(e["address"])):
+                continue  # конфликтующие, пустые и чужие по виду записи сервис не принял бы
+            todo.append((key, {"txid": e["txid"], "vout": e["output_index"],
+                               "address": e["address"], "amount_zat": e["amount_zat"],
+                               "memo": e["memo"]}))
+        for i in range(0, len(todo), PAYMENT_CHUNK):
+            chunk = todo[i:i + PAYMENT_CHUNK]
+            self._json("POST", "/agent/payments", {"payments": [p for _, p in chunk]})
+            self._acked.update(k for k, _ in chunk)
 
     # --- разовые задачи на GPU ---
 
@@ -408,6 +478,9 @@ class Agent:
             jobs = self._json("GET", "/agent/jobs")
         except AgentError:
             return
+        need = 0
+        if isinstance(jobs, dict):  # машина с собственным кошельком: {"jobs", "need_addresses"}
+            need, jobs = jobs.get("need_addresses", 0), jobs.get("jobs")
         if not isinstance(jobs, list):
             return
         valid, listed = [], set()
@@ -460,6 +533,7 @@ class Agent:
         failed = {d for d, _, s, _ in valid if s == "failed"}
         self.remove_images(listed, running, failed)
         self.gpu_step()
+        self.wallet_step(need)
 
     def loop(self):
         while True:
@@ -483,7 +557,9 @@ def main(argv=None):
     r = sub.add_parser("register")
     r.add_argument("--price-zat-hour", type=int, required=True)
     r.add_argument("--base-url", required=True)
-    r.add_argument("--viewing-key-file", required=True)
+    r.add_argument("--viewing-key-file",
+                   help="файл с ключом просмотра; без него нужна переменная ZHOST_AGENT_WALLET"
+                        " (режим собственного кошелька)")
     r.add_argument("--cpus", type=int, default=os.cpu_count() or 1)
     r.add_argument("--mem-mb", type=int, default=1024)
     r.add_argument("--gpu", action="store_true")
@@ -493,10 +569,19 @@ def main(argv=None):
     u = sub.add_parser("run")
     u.add_argument("--state", default=DEFAULT_STATE)
     a = p.parse_args(argv)
-    agent = Agent(a.state, _service_url())
+    wallet_url = os.environ.get("ZHOST_AGENT_WALLET")
+    wallet_name = os.environ.get("ZHOST_AGENT_WALLET_NAME") or "owner"
+    agent = Agent(a.state, _service_url(), wallet_name=wallet_name)
     if a.cmd == "register":
-        with open(a.viewing_key_file, "r", encoding="utf-8") as f:
-            key = f.read().strip()
+        if a.viewing_key_file:
+            with open(a.viewing_key_file, "r", encoding="utf-8") as f:
+                key = f.read().strip()
+        elif wallet_url:
+            key = None
+        else:
+            print("register failed: give --viewing-key-file or set ZHOST_AGENT_WALLET",
+                  file=sys.stderr)
+            return 1
         try:
             power = (a.gpu_power or detect_gpu_power()) if a.gpu else 0
             mid = agent.register(a.price_zat_hour, a.base_url, key, a.cpus, a.mem_mb, a.gpu,
@@ -509,6 +594,15 @@ def main(argv=None):
     if not agent.state.get("token"):
         print("not registered", file=sys.stderr)
         return 1
+    if agent.state.get("self_wallet"):
+        if not wallet_url:
+            print("ZHOST_AGENT_WALLET is not set (machine uses its own wallet)", file=sys.stderr)
+            return 1
+        try:
+            agent.wallet = Wallet(wallet_url)
+        except ValueError:
+            print("ZHOST_AGENT_WALLET is not a valid http(s) url", file=sys.stderr)
+            return 1
     try:
         agent.loop()
     except KeyboardInterrupt:

@@ -283,6 +283,22 @@ python3 -m zhost.agent register --price-zat-hour 60000 \
 python3 -m zhost.agent run
 ```
 
+**Without giving the service a viewing key** (self-wallet mode, added last): leave out
+`--viewing-key-file` and point the agent at the owner's own wallet daemon instead.
+
+```
+export ZHOST_AGENT_WALLET="http://$(cat var/zecd-owner/.cookie)@127.0.0.1:18252"
+export ZHOST_AGENT_WALLET_NAME=owner        # default
+python3 -m zhost.agent register --price-zat-hour 60000 --base-url http://127.0.0.1
+python3 -m zhost.agent run
+```
+
+In this mode the agent takes fresh addresses from the owner's wallet and hands them to
+the service for invoices, and reports to the service only the payments that arrived at
+those addresses. The service holds no key for this machine and never asks a wallet
+about it. The mode needs a registration secret on the service and a wallet daemon the
+agent can reach, so it does not work on Windows (`zecd` has no Windows build).
+
 `--base-url` is the address (scheme and host, no port) where apps on this machine are
 reachable by the service and by visitors; the agent picks a free port for each app.
 Other `register` flags: `--cpus`, `--mem-mb`, `--gpu`, `--gpu-power N`, `--state`
@@ -437,12 +453,16 @@ holds the owners' viewing keys, hands out payment addresses, decides whether a p
 counts, measures availability and computes shares. If it is down there are no new
 deploys or invoices; apps already paid for keep running until their deadline.
 
-Plan for taking that power away, none of it built:
+Plan for taking that power away. Step 1 is built as an optional mode; the rest is not:
 
 1. Each machine runs its own wallet, hands out its own fresh addresses and sees its
-   own payments. The coordinator stops holding viewing keys and stops seeing anyone's
-   payments. (The current wallet daemon, `zecd`, has no Windows build, which is one
-   reason this was not done for the two-machine run.)
+   own payments, so the coordinator holds no viewing key for it (self-wallet mode, see
+   "Agent" above). Verified once on testnet: one deploy on a Linux machine in this
+   mode and a Windows machine in the viewing-key mode, both paid by one transaction.
+   What it does not change: the coordinator still learns the amount and the time of
+   each payment the machine reports, and still decides whether it counts. A machine
+   in this mode can claim a payment that never happened; that only makes it work for
+   free. The viewing-key mode remains the default.
 2. Payment in small portions as the work goes on, so a cheating side loses at most
    one portion and no arbiter is needed. The existing extension flow is close to this.
 3. Availability measured by the customer or by several independent watchers instead

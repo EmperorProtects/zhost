@@ -44,7 +44,7 @@ class DbTest(unittest.TestCase):
         names = {r["name"] for r in self.c.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table'")}
         self.assertEqual(names, {"machine", "deploy", "replica", "invoice",
-                                 "invoice_line", "payment", "checks", "job"})
+                                 "invoice_line", "payment", "checks", "job", "pay_address"})
 
     def test_no_ip_or_viewing_key_columns(self):
         for t in ("machine", "deploy", "replica", "invoice", "invoice_line",
@@ -161,7 +161,7 @@ class DbTest(unittest.TestCase):
     def test_exact_columns_match_data_model(self):
         expected = {
             "machine": ["id", "token_hash", "price_zat_hour", "base_url", "cpus", "mem_mb",
-                        "gpu", "gpu_power", "wallet_account", "last_seen"],
+                        "gpu", "gpu_power", "wallet_account", "self_wallet", "last_seen"],
             "deploy": ["id", "archive", "port", "created"],
             "replica": ["deploy_id", "machine_id", "state", "host_port", "error",
                         "paid_until"],
@@ -171,6 +171,7 @@ class DbTest(unittest.TestCase):
             "payment": ["txid", "output_index", "machine_id", "address", "amount_zat",
                         "memo", "seen"],
             "checks": ["deploy_id", "machine_id", "ts", "ok"],
+            "pay_address": ["address", "machine_id", "used", "created"],
             "job": ["deploy_id", "machine_id", "state", "max_seconds", "seconds", "power",
                     "price_zat_hour", "output", "created"],
         }
@@ -441,7 +442,7 @@ class DbTest(unittest.TestCase):
             self.assertEqual(c2.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             names = {r[0] for r in c2.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'")}
-            self.assertEqual(len(names), 8)
+            self.assertEqual(len(names), 9)
             c2.close()
             c3 = db.connect(p)
             self.assertEqual(c3.execute("SELECT count(*) FROM machine").fetchone()[0], 1)

@@ -47,6 +47,8 @@ ALL_PATHS = [
     ("GET", f"/jobs/{ID}", False),
     ("GET", "/agent/gpu-jobs", True),
     ("POST", f"/agent/gpu-jobs/{ID}", True),
+    ("POST", "/agent/addresses", True),
+    ("POST", "/agent/payments", True),
 ]
 
 
@@ -475,13 +477,14 @@ class TestEdgeCases(ServiceTest):
         limits = {(r.method, r.pattern.pattern): r.max_body for r in service.ROUTES}
         for (m, pat), mb in limits.items():
             self.assertEqual(mb, {("POST", "/deploys"): service.DEPLOY_BODY, ("POST", "/jobs"): service.DEPLOY_BODY}.get(
-                                 (m, pat), service.REPORT_BODY if m == "POST" and "gpu-jobs" in pat
+                                 (m, pat), service.REPORT_BODY if m == "POST" and ("gpu-jobs" in pat or "payments" in pat)
                                  else service.SMALL_BODY))
 
     def test_413_for_every_post_path(self):
         self.insert_machine()
         for method, path, auth in ALL_PATHS:
-            if method != "POST" or path in ("/deploys", "/jobs") or "gpu-jobs" in path:
+            if method != "POST" or path in ("/deploys", "/jobs") or "gpu-jobs" in path \
+                    or path == "/agent/payments":
                 continue
             with self.subTest(path=path):
                 h = {"Content-Length": str(service.SMALL_BODY + 1)}

@@ -26,7 +26,17 @@ CREATE TABLE IF NOT EXISTS machine (
     gpu_power INTEGER NOT NULL DEFAULT 0
         CHECK(typeof(gpu_power) = 'integer' AND gpu_power BETWEEN 0 AND 1024),
     wallet_account INTEGER NOT NULL CHECK(typeof(wallet_account) = 'integer'),
+    self_wallet INTEGER NOT NULL DEFAULT 0
+        CHECK(typeof(self_wallet) = 'integer' AND self_wallet IN (0, 1)),
     last_seen INTEGER NOT NULL DEFAULT 0 CHECK(typeof(last_seen) = 'integer')
+);
+CREATE TABLE IF NOT EXISTS pay_address (
+    address TEXT NOT NULL PRIMARY KEY CHECK(address GLOB '[uz]*'
+              AND length(CAST(address AS BLOB)) <= 512
+              AND instr(CAST(address AS BLOB), x'00') = 0),
+    machine_id TEXT NOT NULL REFERENCES machine(id),
+    used INTEGER NOT NULL DEFAULT 0 CHECK(typeof(used) = 'integer' AND used IN (0, 1)),
+    created INTEGER NOT NULL CHECK(typeof(created) = 'integer')
 );
 CREATE TABLE IF NOT EXISTS deploy (
     id TEXT PRIMARY KEY
@@ -110,4 +120,7 @@ def connect(path):
     if not any(r["name"] == "gpu_power" for r in conn.execute("PRAGMA table_info(machine)")):
         conn.close()
         raise RuntimeError("база старой схемы (нет machine.gpu_power): создайте её заново")
+    if not any(r["name"] == "self_wallet" for r in conn.execute("PRAGMA table_info(machine)")):
+        conn.close()
+        raise RuntimeError("база старой схемы (нет machine.self_wallet): создайте её заново")
     return conn

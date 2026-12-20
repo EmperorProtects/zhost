@@ -100,9 +100,9 @@
 
    Ожидается: `Test Suites: 14 passed`, `Tests: 330 passed`.
 
-Весь набор (`node scripts/test.js --watchAll=false` без путей) проходит: 2167 тестов.
-Не запускается только `src/utils/uris.test.js`: ему нужен собранный Rust-модуль
-`native.node`. Без патча он тоже не запускается.
+Весь набор (`node scripts/test.js --watchAll=false` без путей): 2167 тестов проходят.
+Набор `src/utils/uris.test.js` запускается только после сборки Rust-модуля `native.node`
+(см. ниже). После сборки проходит и он: все 178 наборов зелёные.
 
 ## Что проверено вживую, а что нет
 
@@ -112,9 +112,30 @@
   - testnet ZNS: то же для имени из публичного списка;
   - Zcash.me: существующий профиль, несуществующее имя (`not-found`), имя с недопустимыми
     символами (`invalid-name`).
-- **Не проверено.** Сборка самого приложения Electron. Для неё нужна сборка Rust-модуля
-  (cmake, protoc), на машине их нет. Экран отправки проверен только тестами (jsdom).
-  Чтобы посмотреть вживую, соберите Zingo по его README (`yarn start`).
+- **Собрано и запущено.** Приложение с патчем собрано на Windows 11 и запущено (`yarn start`)
+  без ошибок. Экран отправки глазами проверяется по шагам из «Демо для видео».
+
+## Как собрать само приложение
+
+Zingo состоит из окна на JavaScript (Electron) и движка кошелька на Rust (zingolib). Движок
+компилируется в файл `src/native.node`, через него окно с ним и работает. Все команды
+выполняются в **PowerShell на вашем компьютере**, в папке `zingo-pc`.
+
+1. Нужны программы:
+   - Node.js;
+   - **Rust 1.94 или новее** (1.93 не подходит: библиотека `sqlx` требует 1.94). Обновление:
+     `rustup update stable`;
+   - **CMake**: `winget install --id Kitware.CMake -e`, затем откройте новое окно PowerShell;
+   - **Yarn**: `npm install -g yarn`;
+   - Windows: Visual Studio с компонентом «Разработка классических приложений на C++».
+   protoc не нужен.
+2. Нужно 5–10 ГБ свободного места. Если папка лежит в OneDrive, на время сборки
+   приостановите синхронизацию или вынесите файлы сборки Rust из OneDrive:
+   `$env:CARGO_TARGET_DIR = "C:\zingo-target"` (в том же окне, перед `yarn build`).
+3. Установка с разрешёнными скриптами: `yarn setup`.
+4. Сборка: `yarn build`. В первый раз Rust собирается около 10 минут, весь шаг примерно 11.
+5. Запуск: `yarn start`. Откроется окно Zingo. Окно PowerShell не закрывайте, пока
+   приложение работает.
 
 ## Демо для видео
 
@@ -126,3 +147,11 @@
    `address=`) на другой адрес testnet и откройте снова.
    Появится красный блок, и Send не нажмётся, пока не поставить галочку.
 4. Машина без имени: серая строка «Recipient not found in Zcash Names».
+
+Без zhost можно проверить на чужом публичном имени testnet. Кошелёк должен быть в testnet:
+вставьте ссылку в поле получателя на экране Send.
+
+- Зелёный значок:
+  `zcash:utest1ht8rwfa5jrac5j3yth40n64wlfhm45xnyxhnfgtxv2a6cz2yd3k0cpsupj83qael3zhm7avqtjcrrxkcm378p6xfd5jqav2hzs9d67sc?amount=0.0001&label=almatymeetup.zcash`
+- Красный блок о подмене (тот же адрес, чужое имя в `label`):
+  `zcash:utest1ht8rwfa5jrac5j3yth40n64wlfhm45xnyxhnfgtxv2a6cz2yd3k0cpsupj83qael3zhm7avqtjcrrxkcm378p6xfd5jqav2hzs9d67sc?amount=0.0001&label=kzgpu.zcash`

@@ -72,3 +72,16 @@
   `--max-zat` считается без добивки; в проверке баланса комиссия 5000 затоши × (выходы + 1).
 - `deploy ... --zns` и `job ... --zns` — попросить адреса ZNS-имён машин (запрос с `zns=1`).
   Без флага каждой строке счёта выдаётся новый адрес, даже если у машины есть имя.
+
+## Расширение: веб-интерфейс и SDK заказчика
+
+- `python3 -m zhost.ui [--port N]` (по умолчанию 8765) — локальная страница заказчика на
+  `127.0.0.1`; печатает ссылку `http://127.0.0.1:N/?k=<ключ>`. Читает `ZHOST_SERVICE`,
+  `ZHOST_WALLET`, `ZHOST_WALLET_NAME`, `ZHOST_PROXY`, `ZHOST_CA`. Запросы `/api/...` принимаются
+  только с заголовком `X-Zhost-Key` и заголовком `Host` вида `127.0.0.1:N` или `localhost:N`.
+  Журнал запросов не ведётся.
+- `zhost/sdk.py`: `Client(service_url=None, wallet_url=None, wallet_name=None)` с методами
+  `machines`, `deploy`, `status`, `wait_invoice`, `pay`, `extend`, `report`, `job`,
+  `job_status`, `result`, `balance`. `pay` применяет те же проверки, что команда `pay`:
+  только shielded-адреса, потолок `max_zat`, срок счёта, не больше 16 строк, memo = номер
+  деплоя; при неизвестном исходе — `PaymentUnknown`, повторять нельзя.

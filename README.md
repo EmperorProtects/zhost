@@ -448,6 +448,51 @@ python3 -m zhost.cli report <deploy_id>               # available time and share
 - Open the URL from `status` in a browser once the state is `running`.
 - Client messages are currently printed in Russian.
 
+### 5. Web interface and SDK (customer)
+
+The same customer actions without the command line.
+
+**Web interface.** A local page that runs on the customer's computer:
+
+```
+export ZHOST_SERVICE=http://127.0.0.1:8080
+export ZHOST_WALLET="http://$(cat var/zecd/.cookie)@127.0.0.1:18232"
+python3 -m zhost.ui          # prints "Open: http://127.0.0.1:8765/?k=..."; --port to change
+```
+
+It shows the machines and their prices, uploads a folder, shows the build, the invoice
+(one line per machine), a "Pay from my wallet" button (one shielded transaction, with
+optional padding), the ZIP-321 link for any other wallet, the time left on each machine,
+extension, the shares of the period, and a one-off GPU job with its result after payment.
+It is in English.
+
+It is a separate local process, not part of the service: the wallet address and password
+stay on the customer's computer and the service still never sees keys or money. Because
+the page can spend from the local wallet, it listens on `127.0.0.1` only, every request
+needs the random key from the printed link and must be addressed to `127.0.0.1`, and it
+grants no cross-origin access, so another site open in the same browser cannot press
+"Pay". Anyone who can read that link, or another user of the same computer who learns
+the key, can. Do not show the link on a recording that others see while it is running.
+
+**SDK.** `zhost/sdk.py` is the customer side as a Python library (standard library
+only); the web interface is built on it:
+
+```python
+from zhost.sdk import Client
+
+z = Client()                                # ZHOST_SERVICE and ZHOST_WALLET, or arguments
+d = z.deploy("./example", minutes=3)        # {"deploy_id", "public_id", "app_url"}
+z.wait_invoice(d["deploy_id"])              # lines, due_zat, payment_uri (ZIP-321)
+z.pay(d["deploy_id"], pad=4)                # {"txid", "amount_zat", "recipients"}
+z.status(d["deploy_id"])                    # replicas: state, available, paid_until
+z.extend(d["deploy_id"], minutes=3)         # a new invoice; pay() again
+z.report(d["deploy_id"])                    # availability and share per machine
+```
+
+Also `machines()`, `balance()`, `job()`, `job_status()`, `result()`. Errors are
+`sdk.Error`; `sdk.PaymentUnknown` means the payment may have been sent and must not be
+repeated blindly. `sdk_example.py` is a complete script: deploy, pay, print the address.
+
 ### How an app is run
 
 The agent passes `docker` its arguments as a list, never through a shell, and never
@@ -601,6 +646,24 @@ Other:
     but the owner's compute time is lost. A job that exits non-zero is not billed.
     There is no service-side timeout for a job whose machine went offline.
 
+### Web interface and SDK (added last)
+
+- Unit tests cover the SDK (payment refusals, padding, unknown outcome, no wallet
+  password in errors) and the page server (key, Host check, no payment without the key).
+- Run live once on the two-machine stand through the page's own API: deploy, invoice,
+  payment with padding to 4 outputs, both machines running; a GPU job whose result
+  (the `nvidia-smi` table) appeared only after payment. The page was checked on
+  screenshots from a headless browser, not by clicking through it by hand, and it has
+  no tests in a browser.
+- `sdk_example.py` was run live once: two machines, one transaction, app address printed.
+- One security review; no critical or high findings. Fixed after it: two simultaneous
+  "Pay" requests could both send (now one payment at a time), a payment with an unknown
+  outcome could be offered again (now that id stays blocked until restart), port reuse
+  on Windows. Left as is: the key is in the first link, so it stays in the browser's
+  history while the process runs. The fixes were not reviewed again.
+- The page shows the spendable balance; right after a payment it is 0 for about three
+  minutes while the change confirms.
+
 ### Encryption, Tor and padding (added last)
 
 - **HTTPS:** unit tests with a real self-signed certificate, and one live run of a
@@ -681,7 +744,8 @@ the machine, closing outbound network access, quotas.
   extension); the self-wallet mode, the load balancer and the public id were reviewed, the
   findings fixed, and a second security review (which ran attacks against the code)
   found nothing critical or high; its five cheaper findings were fixed and not
-  reviewed again. The GPU job was not reviewed. HTTPS, the SOCKS5 proxy and payment
+  reviewed again. The GPU job was not reviewed. The web interface and the SDK had one
+  security review (see their section). HTTPS, the SOCKS5 proxy and payment
   padding had one security review: its high finding (an agent could be redirected past
   the proxy) and the cheap ones were fixed and not reviewed again; one finding is left
   open (a client can hold a connection slot by sending the TLS handshake or the request

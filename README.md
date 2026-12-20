@@ -123,7 +123,7 @@ customer (cli)            service                  agent (owner's machine)
 |---|---|---|
 | Blockchain observer | That a shielded transaction exists | Sender, recipients, amounts, memo |
 | Service operator | Amounts and memos of payments coming into machine wallets (through the viewing keys; a viewing key shows everything about that wallet, which is why it must be a dedicated one); the uploaded app archive; machine addresses and prices; the deploy id | The customer's identity (there is no account); the customer's wallet or balance. IP addresses are **not written** to logs or the database, but see the note below |
-| Machine owner | Their own incoming payment and its memo; the app archive (full source); the app's traffic; IP addresses of people who visit the app | The customer's identity; payments to other machines |
+| Machine owner | Their own incoming payment and its memo; the app archive (full source); the app's traffic; IP addresses of visitors only if they use the machine's direct address (through the single address the machine sees the service, not the visitor) | The customer's identity; payments to other machines |
 | Customer | Addresses (URLs) of the machines running the app; the per-line payment addresses; machine prices | Owners' identities; owners' wallets beyond the invoice address |
 
 Known leaks, stated plainly:
@@ -389,9 +389,11 @@ Security and trust:
 - **The machine owner sees the app's code** and its traffic.
 - **Outbound network access from containers is not blocked.** Builds also run the
   customer's Dockerfile on the owner's machine, inside Docker.
-- **The service connects to whatever address the owner registered** (availability
-  checks), so an owner can make the service send GET requests to an address of their
-  choice.
+- **The service connects to whatever host the owner registered** (availability checks
+  and the load balancer), so an owner can make the service send requests to a host of
+  their choice and, through the single address, read the answers. Loopback, link-local
+  addresses and the service's own port are refused; hosts on private networks are not,
+  because that is where the machines are.
 - **Do not put a proxy with an access log in front of the service**: it would record
   the IP addresses the service itself avoids recording.
 - **No quotas on deploys.** Anyone who can reach the service can upload archives.
@@ -421,10 +423,32 @@ Other:
 
 ### Stage 4 features (added last, less tested)
 
-- **Single address.** `GET /app/<deploy_id>` on the service redirects (302) to a copy
-  that is running and passed its last availability check; 503 if there is none.
-  `status` prints this address. Covered by unit tests only; not exercised in a live run
-  with a running copy.
+- **Single address with a load balancer.** `/app/<deploy_id>/<path>` on the service is
+  a reverse proxy (GET, HEAD, POST up to 1 MB): it sends each request to one of the
+  copies that are running and passed their last availability check, in turn, and moves
+  to the next copy if one does not connect. 503 if there is no such copy, 502 if all
+  fail. `status` prints this address.
+  - What it changes for privacy: a visitor is no longer sent to the machine's address, and
+    the machine owner no longer sees the visitor's IP address (no `X-Forwarded-For` or
+    similar header is added; `User-Agent` is passed on). The price: the app's traffic
+    now passes through the service, in plain HTTP, so the service operator could read
+    it. Nothing about these requests is logged.
+  - All apps share the service's origin, so the proxy does not pass cookies in either
+    direction and adds `Content-Security-Policy: sandbox ...`: apps that need cookie
+    sessions or browser storage do not work through the single address (the direct
+    machine address from `status` still works for them). Links inside an app must be
+    relative, because the app is served under `/app/<deploy_id>/`.
+  - Limits: response body up to 8 MB, buffered, no streaming and no WebSocket; 30 s for
+    a whole request; 16 requests in flight in total and 4 per deploy.
+  - The proxy connects only to `http://<host>` of a registered machine and the port its
+    agent reported. It refuses link-local addresses, its own port, and loopback unless
+    the service is started with `--allow-loopback-replicas` (needed when service and
+    agent share one host, as in the demo). A machine owner can still point it at a
+    host on a private network the service can reach; see Limitations.
+  - Verified live once on two machines (Linux and Windows): pages served through the
+    single address with no redirect, and with the Linux copy stopped all requests were
+    answered by the Windows copy. Alternation between two healthy copies is covered by
+    unit tests only.
 - **One GPU compute job, paid after the fact.** `python3 -m zhost.cli job <folder>
   [--max-seconds N]` sends a folder with a Dockerfile to the cheapest online machine
   that declared a GPU. The agent builds it, runs it to completion (`--gpus all`,
@@ -486,7 +510,8 @@ the machine, closing outbound network access, quotas.
 - **Process:** Spec Kit (specification, then plan, then tasks; see
   `specs/001-private-zec-hosting/` and `.specify/memory/constitution.md`). Reviews and
   security checks by separate AI agents covered the base flow (deploy, payment,
-  extension); the stage 4 features (single address, GPU job) were not reviewed.
+  extension); the self-wallet mode and the load balancer were each reviewed once and the
+  findings fixed, without a second review; the GPU job was not reviewed.
 - **Third-party software:** `zecd` (wallet) and Docker are used as external programs;
   no third-party code is included in this repository.
 

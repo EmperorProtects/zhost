@@ -6,7 +6,10 @@ bytes -> application/gzip, код 204 -> без тела. Третий элем�
 словарь заголовков ответа: (302, {}, {"Location": url}).
   route(method, pattern, handler, auth=False, max_body=SMALL_BODY, write=None)
   Request: conn, params, query, body, machine, settings, now (целые секунды Unix,
-           server.clock()).
+           server.clock()), raw_query (строка запроса как есть), headers (заголовки запроса).
+  Сырой ответ (балансировщик /app): обработчик может вернуть (код, функция); функция
+  вызывается уже после закрытия соединения с базой как функция(server) и возвращает
+  (код, [(имя, значение)], bytes): заголовки пишутся как есть, без JSON-обвязки.
   Ошибку для клиента: raise HttpError(код, "текст"). Всё остальное, включая ValueError,
   -> 500 "internal error" без текста исключения.
 
@@ -36,10 +39,14 @@ FR-024: IP-адреса не пишутся. Журнал http.server отклю
 import argparse
 import hashlib
 import hmac
+import http.client
+import ipaddress
+import itertools
 import json
 import os
 import re
 import secrets
+import socket
 import sqlite3
 import sys
 import threading
@@ -49,7 +56,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import NamedTuple
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from zhost import db, shares
 from zhost.wallet import MAX_ZAT, Wallet, WalletError, _is_shielded
@@ -62,6 +69,12 @@ REQUEST_DEADLINE = 60  # секунд на весь запрос от начал
 DRAIN_IDLE = 0.5  # пауза в данных, после которой вычитывание тела перед отказом бросают
 MAX_CONNECTIONS = 32  # одновременно обрабатываемых соединений
 MAX_UPLOADS = 4  # одновременных запросов с телом больше SMALL_BODY
+MAX_PROXY = 16  # одновременных проксируемых запросов /app, чтобы не съесть слоты API
+PROXY_TIMEOUT = 10  # секунд на подключение и на один recv от копии
+PROXY_BUDGET = 30  # секунд на весь проксируемый запрос, со всеми переходами на другие копии
+MAX_PROXY_DEPLOY = 4  # одновременных проксируемых запросов к одному деплою
+PROXY_BODY = 1024 * 1024  # тело POST к приложению
+PROXY_CAP = 8 * 1024 * 1024  # потолок тела ответа копии
 CHUNK = 64 * 1024
 
 
@@ -86,6 +99,9 @@ class Request(NamedTuple):
     machine: object   # sqlite3.Row машины для агентских путей, иначе None
     settings: dict    # {"wallet_url": ...}
     now: int          # целые секунды Unix из server.clock()
+    raw_query: str = ""  # строка запроса без "?", как пришла
+    headers: object = None  # заголовки запроса (http.client.HTTPMessage)
+    method: str = "GET"
 
 
 class Route(NamedTuple):
@@ -145,7 +161,8 @@ MAX_JOB_SECONDS = 300
 MAX_OUTPUT = 65536  # байт результата задачи
 BUILD_DEADLINE = 900  # секунд на сборку, потом копия assigned/building считается failed
 LOOP_INTERVAL = 5
-_URL = re.compile(r"https?://[^\s\x00-\x1f\x7f]+")
+_BASE_URL = re.compile(r"http://(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,253}[A-Za-z0-9])?"
+                       r"|\[[0-9A-Fa-f:.]{2,45}\])")  # только http://хост: без порта, пути, учётных данных
 _PORT = re.compile(r"[0-9]{1,5}")
 _MINUTES = re.compile(r"[0-9]{1,5}")
 _HEADER_BAD = re.compile(r"[\r\n\x00]")
@@ -272,7 +289,7 @@ def machines_register(req):
     gpu_power = data.get("gpu_power")
     if not _is_int(price, 1, MAX_PRICE):
         raise HttpError(400, "bad price_zat_hour")
-    if not (isinstance(url, str) and len(url.encode("utf-8")) <= 256 and _URL.fullmatch(url)):
+    if not (isinstance(url, str) and len(url) <= 256 and _BASE_URL.fullmatch(url)):
         raise HttpError(400, "bad base_url")
     if not _is_int(cpus, 1, 2 ** 31) or not _is_int(mem, 1, 2 ** 31):
         raise HttpError(400, "bad cpus or mem_mb")
@@ -381,23 +398,240 @@ def _available(conn, deploy_id, replica):
     return None if row is None else bool(row["ok"])
 
 
-def app_redirect(req):
-    """Единый адрес: 302 на любую копию в running, у которой последняя проверка успешна."""
+_PROXY_IN = ("Accept", "Accept-Language", "Accept-Encoding", "Content-Type",
+             "User-Agent", "Range", "If-None-Match", "If-Modified-Since")
+# Заголовки ответа, которые не передаются: транспортные и те, что пишет сам сервис.
+_PROXY_DROP = {"connection", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade",
+               "content-length", "server", "date",
+               # общий источник (origin) для всех приложений: куки и политики копии не пропускаем
+               "set-cookie", "service-worker-allowed", "clear-site-data",
+               "strict-transport-security", "content-security-policy", "x-content-type-options"}
+_PROXY_TARGET = re.compile(r"[\x21-\x7e]*")  # печатный ASCII без пробелов и управляющих
+
+
+class _ConnectError(Exception):
+    """Не удалось подключиться к копии: запрос не отправлялся."""
+
+
+class _SendError(Exception):
+    """Обрыв или таймаут после подключения, до строки статуса ответа."""
+
+
+class _BodyError(Exception):
+    """Ответ копии начался, но тело оборвано или больше PROXY_CAP."""
+
+
+def _address_ok(ip, allow_loopback):
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped  # ::ffff:127.0.0.1 проверяется как 127.0.0.1
+    if ip.is_unspecified or ip.is_multicast or ip.is_link_local:
+        return False
+    return allow_loopback or not ip.is_loopback
+
+
+def replica_target(base_url, port, own_port=None, allow_loopback=False, resolve=socket.getaddrinfo):
+    """Единственное место, где (base_url машины, порт копии) становится адресом подключения;
+    его используют и проверка доступности, и прокси. Возвращает (проверенный IP-адрес,
+    значение Host) или None, если цель не годится. Имя разрешается один раз; подключаться
+    нужно к возвращённому адресу, не к имени."""
+    if not (isinstance(base_url, str) and len(base_url) <= 256 and _BASE_URL.fullmatch(base_url)):
+        return None
+    if type(port) is not int or not 1024 <= port <= 65535 or port == own_port:
+        return None
+    host = base_url[len("http://"):]
+    name = host[1:-1] if host.startswith("[") else host
+    try:
+        infos = resolve(name, port, type=socket.SOCK_STREAM)
+        addrs = [ipaddress.ip_address(i[4][0].split("%")[0]) for i in infos]
+    except (OSError, ValueError):
+        return None
+    if not addrs or not all(_address_ok(a, allow_loopback) for a in addrs):
+        return None
+    return str(addrs[0]), "%s:%d" % (host, port)
+
+
+class _ConnectError(Exception):
+    """Не удалось подключиться к копии: запрос не отправлялся."""
+
+
+class _SendError(Exception):
+    """Обрыв или таймаут после подключения, до строки статуса ответа."""
+
+
+class _BodyError(Exception):
+    """Ответ копии начался, но тело оборвано, не уложилось в срок или больше PROXY_CAP."""
+
+
+def _kill(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def _fetch(ip, port, method, target, headers, body, deadline):
+    """Один запрос к копии без прокси из окружения и без редиректов:
+    (статус, [(имя, значение)], тело). deadline (time.monotonic) покрывает всё: подключение,
+    отправку, заголовки и тело; по его истечении сокет закрывает таймер, поэтому медленная
+    копия не держит поток дольше срока."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise _ConnectError
+    conn = http.client.HTTPConnection(ip, port, timeout=PROXY_TIMEOUT)
+    timer = None
+    try:
+        try:
+            conn.sock = socket.create_connection((ip, port), timeout=min(PROXY_TIMEOUT, left))
+        except OSError:
+            raise _ConnectError from None
+        conn.sock.settimeout(PROXY_TIMEOUT)
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), _kill, (conn.sock,))
+        timer.daemon = True
+        timer.start()
+        try:
+            conn.request(method, target, body=body or None, headers=headers)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException):
+            raise _SendError from None
+        try:
+            out, size = [], 0
+            if method != "HEAD":
+                while True:
+                    chunk = resp.read(8192)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > PROXY_CAP:
+                        raise _BodyError
+                    out.append(chunk)
+        except (OSError, http.client.HTTPException):
+            raise _BodyError from None
+        data = b"".join(out)
+        if time.monotonic() >= deadline:
+            raise _BodyError  # сокет закрыт по сроку: обрыв похож на конец тела
+        declared = resp.getheader("Content-Length")
+        if (method != "HEAD" and resp.status >= 200 and resp.status not in (204, 304)
+                and declared is not None and declared.strip().isdigit()
+                and int(declared) != len(data)):
+            raise _BodyError  # тело короче объявленного
+        return resp.status, resp.getheaders(), data
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
+
+
+_proxy_turn = itertools.count()  # круговой выбор: общий счётчик процесса
+
+
+def app_proxy(req):
+    """Единый адрес: обратный прокси к копии в running с успешной последней проверкой.
+    К базе обращается только здесь; сеть — в возвращаемой функции, после закрытия соединения."""
     deploy_id = req.params["id"]
     conn = req.conn
     if conn.execute("SELECT 1 FROM deploy WHERE id = ?", (deploy_id,)).fetchone() is None:
         raise HttpError(404, "not found")
-    urls = []
+    rest = req.params.get("rest") or "/"
+    if rest.startswith("//") or not _PROXY_TARGET.fullmatch(rest) \
+            or not _PROXY_TARGET.fullmatch(req.raw_query):
+        raise HttpError(400, "bad path")
+    target = rest + ("?" + req.raw_query if req.raw_query else "")
+    candidates = []
     for r in conn.execute(
             "SELECT r.machine_id, r.state, r.host_port, m.base_url FROM replica r"
             " JOIN machine m ON m.id = r.machine_id WHERE r.deploy_id = ? AND r.state = 'running'"
             " AND r.host_port IS NOT NULL ORDER BY r.machine_id", (deploy_id,)).fetchall():
-        url = "%s:%d/" % (r["base_url"], r["host_port"])  # только данные машины, не запроса
-        if _available(conn, deploy_id, r) and not _HEADER_BAD.search(url):
-            urls.append(url)
-    if not urls:
+        if _available(conn, deploy_id, r):  # адрес — только из базы, не из запроса
+            candidates.append((r["base_url"], r["host_port"]))
+    if not candidates:
         raise HttpError(503, "no replica available")
-    return 302, {}, {"Location": urls[req.now % len(urls)]}
+    method = req.method
+    headers = {}
+    for name in _PROXY_IN:
+        value = req.headers.get(name) if req.headers is not None else None
+        if value is not None and not _HEADER_BAD.search(value):
+            headers[name] = value
+    start = next(_proxy_turn)
+    body = req.body
+
+    def run(server):
+        """Возвращает (код, заголовки, тело, release): слот держится, пока тело не записано."""
+        if not server.proxy_enter(deploy_id):
+            raise HttpError(503, "busy")
+        keep = False
+        try:
+            deadline = time.monotonic() + PROXY_BUDGET
+            tried = 0
+            for i in range(len(candidates)):
+                if time.monotonic() >= deadline:
+                    break
+                base_url, port = candidates[(start + i) % len(candidates)]
+                found = replica_target(base_url, port, server.own_port, server.allow_loopback)
+                if found is None:
+                    continue
+                ip, host_header = found
+                tried += 1
+                try:
+                    status, answer, payload = server.proxy_fetch(
+                        ip, port, method, target, dict(headers, Host=host_header), body, deadline)
+                except _ConnectError:
+                    continue
+                except _SendError:
+                    if method == "POST":
+                        break  # запрос мог дойти: повтор удвоил бы действие
+                    continue
+                except _BodyError:
+                    break
+                if not 200 <= status <= 599:
+                    break
+                code, out, payload = _proxy_reply(method, status, answer, payload, deploy_id,
+                                                  host_header)
+                keep = True
+                return code, out, payload, lambda: server.proxy_leave(deploy_id)
+            if not tried and time.monotonic() < deadline:
+                raise HttpError(503, "no replica available")
+        finally:
+            if not keep:
+                server.proxy_leave(deploy_id)
+        raise HttpError(502, "bad gateway")
+    return 200, run
+
+
+_PROXY_SAFE = {"Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals",
+               "X-Content-Type-Options": "nosniff"}
+
+
+def _proxy_location(value, deploy_id, host_header):
+    """Location копии -> адрес под /app/{id}; чужие абсолютные адреса не трогаем."""
+    base = "/app/" + deploy_id
+    if value.startswith("/") and not value.startswith("//"):
+        return base + value
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return value
+    if parts.scheme == "http" and parts.netloc.lower() == host_header.lower():
+        tail = parts.path + ("?" + parts.query if parts.query else "") \
+            + ("#" + parts.fragment if parts.fragment else "")
+        return base + tail
+    return value
+
+
+def _proxy_reply(method, status, answer, payload, deploy_id, host_header):
+    keep = {"content-length"} if method == "HEAD" else set()  # у HEAD длину говорит копия
+    out = []
+    for k, v in answer:
+        low = k.lower()
+        if ((low in _PROXY_DROP and low not in keep) or low.startswith("proxy-")
+                or _HEADER_BAD.search(k) or _HEADER_BAD.search(v)):
+            continue
+        if low == "location":
+            v = _proxy_location(v, deploy_id, host_header)
+        out.append((k, v))
+    out.extend(_PROXY_SAFE.items())
+    if method != "HEAD" and status not in (204, 304):
+        out.append(("Content-Length", str(len(payload))))
+    return status, out, payload
 
 
 def deploys_report(req):
@@ -852,10 +1086,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def _http_fetch(url):
-    """True, если получен ответ HTTP с кодом < 500. Любая ошибка соединения -> False."""
+def _http_fetch(url, host=None):
+    """True, если получен ответ HTTP с кодом < 500. Любая ошибка соединения -> False.
+    host: значение заголовка Host (url содержит проверенный IP-адрес)."""
     try:
-        with _opener.open(url, timeout=HEALTH_TIMEOUT) as resp:
+        request = urllib.request.Request(url, headers={"Host": host} if host else {})
+        with _opener.open(request, timeout=HEALTH_TIMEOUT) as resp:
             resp.read(HEALTH_BODY)
             return resp.status < 500
     except urllib.error.HTTPError as e:
@@ -865,11 +1101,13 @@ def _http_fetch(url):
         return False
 
 
-def check_health(db_path, now, fetch=None):
+def check_health(db_path, now, fetch=None, own_port=None, allow_loopback=False,
+                 resolve=socket.getaddrinfo):
     """Фоновый шаг: проверить доступность каждой копии в running с известным host_port.
     Запросы идут вне транзакции, параллельно; результаты пишутся одной короткой транзакцией.
-    fetch: (url) -> bool, по умолчанию настоящий GET."""
-    fetch = fetch or _http_fetch
+    fetch: (url) -> bool, по умолчанию настоящий GET. Адрес цели строит replica_target, как и у
+    прокси; цель, которую он отвергает, считается неуспешной проверкой."""
+    call = (lambda url, host: fetch(url)) if fetch else _http_fetch
     conn = db.connect(db_path)
     try:
         rows = conn.execute(
@@ -877,13 +1115,17 @@ def check_health(db_path, now, fetch=None):
             " JOIN machine m ON m.id = r.machine_id"
             " WHERE r.state = 'running' AND r.host_port IS NOT NULL"
             " ORDER BY r.deploy_id, r.machine_id").fetchall()
-        targets = [(r["deploy_id"], r["machine_id"], "%s:%d/" % (r["base_url"], r["host_port"]))
+        targets = [(r["deploy_id"], r["machine_id"], (r["base_url"], r["host_port"]))
                    for r in rows if 1024 <= r["host_port"] <= 65535]
         results = [False] * len(targets)
 
-        def probe(i, url):
-            try:
-                results[i] = bool(fetch(url))
+        def probe(i, spec):
+            try:  # разрешение имени тоже внутри потока: зависший DNS упирается в срок
+                found = replica_target(spec[0], spec[1], own_port, allow_loopback, resolve)
+                if found is not None:
+                    ip, host_header = found
+                    shown = "[%s]" % ip if ":" in ip else ip
+                    results[i] = bool(call("http://%s:%d/" % (shown, spec[1]), host_header))
             except Exception:
                 results[i] = False
 
@@ -906,7 +1148,7 @@ def check_health(db_path, now, fetch=None):
         conn.close()
 
 
-def _background(db_path, wallet, clock):
+def _background(db_path, wallet, clock, own_port=None, allow_loopback=False):
     last_health = None
     while True:
         for step in (make_invoices, make_job_invoices, check_payments):
@@ -918,7 +1160,7 @@ def _background(db_path, wallet, clock):
         if last_health is None or now - last_health >= shares.CHECK_INTERVAL_SECONDS:
             last_health = now
             try:
-                check_health(db_path, now)
+                check_health(db_path, now, own_port=own_port, allow_loopback=allow_loopback)
             except Exception as e:
                 print(f"background error: check_health {type(e).__name__}", file=sys.stderr)
         time.sleep(LOOP_INTERVAL)
@@ -928,6 +1170,8 @@ def _background(db_path, wallet, clock):
 _ID = r"(?P<id>[0-9a-f]{32})"
 _DEPLOY_ID = r"(?P<deploy_id>[0-9a-f]{32})"
 
+_APP = rf"/app/{_ID}(?P<rest>/[^?]*)?"
+
 ROUTES = [
     route("GET", r"/machines", machines_list),
     route("POST", r"/machines", machines_register, write=False),  # кошелёк: см. докстринг модуля
@@ -935,7 +1179,9 @@ ROUTES = [
     route("GET", rf"/deploys/{_ID}", deploys_status),
     route("POST", rf"/deploys/{_ID}/invoices", invoices_extend, write=False),  # кошелёк
     route("GET", rf"/deploys/{_ID}/report", deploys_report),
-    route("GET", rf"/app/{_ID}", app_redirect),
+    route("GET", _APP, app_proxy, write=False),
+    route("HEAD", _APP, app_proxy, write=False),
+    route("POST", _APP, app_proxy, max_body=PROXY_BODY, write=False),
     route("POST", r"/jobs", jobs_create, max_body=DEPLOY_BODY),
     route("GET", rf"/jobs/{_ID}", jobs_status),
     route("GET", r"/agent/gpu-jobs", agent_gpu_jobs, auth=True, write=True),  # last_seen
@@ -991,8 +1237,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Connection", "close")
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != "HEAD":
+            self.wfile.write(payload)
         self.close_connection = True
+
+    def _write_body(self, payload):
+        self.wfile.write(payload)
+
+    def _send_raw(self, code, headers):
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Connection", "close")
+        self.end_headers()
 
     def _error(self, code, text):
         if not self._consumed:
@@ -1105,13 +1362,26 @@ class Handler(BaseHTTPRequestHandler):
             if hit.write:
                 conn.execute("BEGIN IMMEDIATE")
             req = Request(conn, m.groupdict(), query, body, machine, self.server.settings,
-                          self.server.clock())
+                          self.server.clock(), qs, self.headers, self.command)
             with conn:
                 code, result, *extra = hit.handler(req)
-                headers = extra[0] if extra else None
-                ctype, payload = _encode(code, result)
+                if callable(result):
+                    pass  # сырой ответ: сеть только после закрытия соединения с базой
+                else:
+                    headers = extra[0] if extra else None
+                    ctype, payload = _encode(code, result)
         finally:
             conn.close()
+        if callable(result):
+            code, headers, payload, release = result(self.server)
+            try:  # слот прокси занят, пока тело не записано посетителю
+                self._send_raw(code, headers)
+                if self.command != "HEAD":
+                    self._write_body(payload)
+                self.close_connection = True
+            finally:
+                release()
+            return
         self._send(code, ctype, payload, headers)
 
     def _machine(self, conn):
@@ -1121,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
         return conn.execute("SELECT * FROM machine WHERE token_hash = ?",
                             (token_hash(m.group(1)),)).fetchone()
 
-    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _handle
+    do_GET = do_HEAD = do_POST = do_PUT = do_DELETE = do_PATCH = _handle
 
 
 class Server(ThreadingHTTPServer):
@@ -1129,7 +1399,31 @@ class Server(ThreadingHTTPServer):
         super().__init__(*args, **kwargs)
         self.slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
         self.uploads = threading.BoundedSemaphore(MAX_UPLOADS)
+        self.proxy_slots = threading.BoundedSemaphore(MAX_PROXY)
+        self.proxy_fetch = _fetch
+        self.proxy_deploys = {}  # деплой -> число запросов в работе
+        self.proxy_lock = threading.Lock()
+        self.own_port = self.server_address[1]  # на себя проксировать нельзя
+        self.allow_loopback = False
         self.clock = lambda: int(time.time())
+
+    def proxy_enter(self, deploy_id):
+        with self.proxy_lock:
+            if self.proxy_deploys.get(deploy_id, 0) >= MAX_PROXY_DEPLOY:
+                return False
+            if not self.proxy_slots.acquire(blocking=False):
+                return False
+            self.proxy_deploys[deploy_id] = self.proxy_deploys.get(deploy_id, 0) + 1
+            return True
+
+    def proxy_leave(self, deploy_id):
+        with self.proxy_lock:
+            n = self.proxy_deploys.get(deploy_id, 0) - 1
+            if n > 0:
+                self.proxy_deploys[deploy_id] = n
+            else:
+                self.proxy_deploys.pop(deploy_id, None)
+            self.proxy_slots.release()
 
     def process_request(self, request, client_address):
         if not self.slots.acquire(blocking=False):
@@ -1152,7 +1446,7 @@ class Server(ThreadingHTTPServer):
         print(f"connection error: {sys.exc_info()[0].__name__}", file=sys.stderr)
 
 
-def make_server(db_path, host, port, wallet_url, register_secret=None):
+def make_server(db_path, host, port, wallet_url, register_secret=None, allow_loopback=False):
     folder = os.path.dirname(db_path)
     if folder:
         os.makedirs(folder, mode=0o700, exist_ok=True)
@@ -1161,6 +1455,7 @@ def make_server(db_path, host, port, wallet_url, register_secret=None):
     conn.close()
     server = Server((host, port), Handler)
     server.db_path = db_path
+    server.allow_loopback = allow_loopback
     server.settings = {"wallet_url": wallet_url}
     if register_secret:
         server.settings["register_secret"] = register_secret
@@ -1176,15 +1471,22 @@ def main(argv=None):
                    help="адрес HTTP-интерфейса кошелька (или переменная ZHOST_WALLET)")
     p.add_argument("--register-secret", default=os.environ.get("ZHOST_REGISTER_SECRET"),
                    help="секрет регистрации машин (или переменная ZHOST_REGISTER_SECRET)")
+    p.add_argument("--allow-loopback-replicas", action="store_true",
+                   help="разрешить копии на 127.0.0.0/8 и ::1 (только для демо на одной машине)")
     args = p.parse_args(argv)
     if not args.wallet:
         p.error("--wallet or ZHOST_WALLET is required")
     if not args.register_secret:
         print("warning: machine registration is open (set ZHOST_REGISTER_SECRET)",
               file=sys.stderr, flush=True)
-    server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None)
-    threading.Thread(target=_background, args=(args.db, Wallet(args.wallet), server.clock),
-                     daemon=True).start()
+    if args.allow_loopback_replicas:
+        print("warning: replicas on loopback addresses are allowed (demo mode)",
+              file=sys.stderr, flush=True)
+    server = make_server(args.db, args.host, args.port, args.wallet, args.register_secret or None,
+                         args.allow_loopback_replicas)
+    threading.Thread(target=_background,
+                     args=(args.db, Wallet(args.wallet), server.clock, server.own_port,
+                           args.allow_loopback_replicas), daemon=True).start()
     print(f"listening on {args.host}:{server.server_address[1]}", flush=True)
     try:
         server.serve_forever()

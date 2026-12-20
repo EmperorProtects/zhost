@@ -43,6 +43,8 @@ ALL_PATHS = [
     ("GET", f"/agent/deploys/{ID}/archive", True),
     ("POST", f"/agent/replicas/{ID}", True),
     ("GET", f"/app/{ID}", False),
+    ("HEAD", f"/app/{ID}", False),
+    ("POST", f"/app/{ID}", False),
     ("POST", "/jobs", False),
     ("GET", f"/jobs/{ID}", False),
     ("GET", "/agent/gpu-jobs", True),
@@ -476,7 +478,8 @@ class TestEdgeCases(ServiceTest):
         self.assertEqual(service.DEPLOY_BODY, 20 * 1024 * 1024)
         limits = {(r.method, r.pattern.pattern): r.max_body for r in service.ROUTES}
         for (m, pat), mb in limits.items():
-            self.assertEqual(mb, {("POST", "/deploys"): service.DEPLOY_BODY, ("POST", "/jobs"): service.DEPLOY_BODY}.get(
+            self.assertEqual(mb, {("POST", "/deploys"): service.DEPLOY_BODY, ("POST", "/jobs"): service.DEPLOY_BODY,
+                         ("POST", service._APP): service.PROXY_BODY}.get(
                                  (m, pat), service.REPORT_BODY if m == "POST" and ("gpu-jobs" in pat or "payments" in pat)
                                  else service.SMALL_BODY))
 
@@ -484,7 +487,8 @@ class TestEdgeCases(ServiceTest):
         self.insert_machine()
         for method, path, auth in ALL_PATHS:
             if method != "POST" or path in ("/deploys", "/jobs") or "gpu-jobs" in path \
-                    or path == "/agent/payments":
+                    or path == "/agent/payments" \
+                    or path.startswith("/app/"):  # у /app свой предел (PROXY_BODY): TestApp
                 continue
             with self.subTest(path=path):
                 h = {"Content-Length": str(service.SMALL_BODY + 1)}
@@ -1287,8 +1291,24 @@ class TestHandlers(ServiceTest):
 
 
 
+class FakeReplicas:
+    """Подмена server.proxy_fetch: без сокетов. script: (host, port) -> действие или список."""
+
+    def __init__(self):
+        self.calls = []
+        self.script = {}
+        self.default = (200, [("Content-Type", "text/plain")], b"ok")
+
+    def __call__(self, host, port, method, target, headers, body, deadline=None):
+        self.calls.append((host, port, method, target, dict(headers), body))
+        act = self.script.get((host, port), self.default)
+        if isinstance(act, Exception) or (isinstance(act, type) and issubclass(act, Exception)):
+            raise act
+        return act
+
+
 class TestApp(ServiceTest):
-    """T019: единый адрес /app/{id}."""
+    """Единый адрес /app/{id}: обратный прокси с круговым выбором и переходом на другую копию."""
 
     def setUp(self):
         super().setUp()
@@ -1305,6 +1325,8 @@ class TestApp(ServiceTest):
                          (self.did, now))
         conn.close()
         self.now = now
+        self.fake = FakeReplicas()
+        self.server.proxy_fetch = self.fake
 
     def replica(self, machine, state="running", port=20001, checks=()):
         conn = db.connect(self.db_path)
@@ -1316,43 +1338,474 @@ class TestApp(ServiceTest):
                              (self.did, machine, self.now + i, ok))
         conn.close()
 
-    def get(self):
-        status, _, data, r = self.request("GET", f"/app/{self.did}")
-        return status, json.loads(data), r.getheader("Location")
+    def two(self):
+        self.replica("m1", port=20001, checks=[1])
+        self.replica("m2", port=20002, checks=[1])
 
-    def test_redirect_to_live_replica(self):
+    def get(self, path="", method="GET", **kw):
+        return self.request(method, f"/app/{self.did}{path}", **kw)
+
+    def test_path_and_query_mapping(self):
         self.replica("m1", checks=[1])
-        status, _, loc = self.get()
-        self.assertEqual((status, loc), (302, "http://10.0.0.1:20001/"))
+        for given, want in (("", "/"), ("/", "/"), ("/a/b?x=1", "/a/b?x=1"), ("?q=2", "/?q=2"),
+                            ("/a/../b", "/a/../b"), ("/%0d%0a", "/%0d%0a")):
+            self.get(given)
+            self.assertEqual(self.fake.calls[-1][3], want)
 
-    def test_skips_replica_with_failed_last_check_or_not_running(self):
-        self.replica("m1", port=20001, checks=[1, 0])  # последняя проверка неуспешна
-        self.replica("m2", port=20002, checks=[0, 1])  # последняя успешна
-        for _ in range(3):
-            self.assertEqual(self.get()[2], "http://10.0.0.2:20002/")
+    def test_bad_paths_rejected(self):
+        self.replica("m1", checks=[1])
+        self.assertEqual(self.get("//evil.example/x")[0], 400)
+        for tail in (b"/\xd0\xb6", b"/x?a=\xd0\xb6"):  # не ASCII: клиент http.client такое не шлёт
+            with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+                sock.sendall(b"GET /app/" + self.did.encode() + tail
+                             + b" HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                self.assertIn(b" 400 ", sock.recv(100), tail)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.putrequest("GET", f"/app/{self.did}x", skip_host=True)
+        c.endheaders()
+        self.assertEqual(c.getresponse().status, 404)
+        c.close()
+        self.assertEqual(self.fake.calls, [])
+
+    def test_header_whitelist_and_host(self):
+        self.replica("m1", port=20001, checks=[1])
+        self.get("/", headers={"X-Forwarded-For": "1.2.3.4", "Forwarded": "for=1.2.3.4",
+                               "X-Real-IP": "1.2.3.4", "Via": "x", "Authorization": "secret",
+                               "Cookie": "a=b", "User-Agent": "ua", "Accept": "*/*"})
+        host, port, method, target, headers, body = self.fake.calls[0]
+        self.assertEqual((host, port, method), ("10.0.0.1", 20001, "GET"))
+        self.assertEqual(headers["Host"], "10.0.0.1:20001")
+        self.assertNotIn("Cookie", headers)  # общий origin: куки посетителя копии не уходят
+        self.assertEqual(headers["User-Agent"], "ua")
+        low = {k.lower() for k in headers}
+        self.assertFalse(low & {"x-forwarded-for", "forwarded", "x-real-ip", "via", "authorization"})
+        self.assertLessEqual(low, {"host", "accept", "accept-language", "accept-encoding",
+                                   "content-type", "user-agent", "range",
+                                   "if-none-match", "if-modified-since"})
+
+    def test_response_headers(self):
+        self.replica("m1", checks=[1])
+        self.fake.default = (201, [
+            ("Content-Type", "text/html"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"),
+            ("Location", "http://other/x"), ("Connection", "close"), ("Keep-Alive", "1"),
+            ("Transfer-Encoding", "chunked"), ("Proxy-Authenticate", "x"), ("Upgrade", "h2"),
+            ("TE", "x"), ("Trailer", "x"), ("Content-Length", "999"), ("ETag", '"e"')], b"hello")
+        status, ctype, data, r = self.get()
+        self.assertEqual((status, ctype, data), (201, "text/html", b"hello"))
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        self.assertEqual(r.getheader("Location"), "http://other/x")
+        self.assertEqual(r.getheader("ETag"), '"e"')
+        self.assertEqual(r.getheader("Content-Length"), "5")
+        for h in ("Keep-Alive", "Transfer-Encoding", "Proxy-Authenticate", "Upgrade", "TE", "Trailer"):
+            self.assertIsNone(r.getheader(h), h)
+
+    def test_round_robin(self):
+        self.two()
+        for _ in range(4):
+            self.get()
+        ports = [c[1] for c in self.fake.calls]
+        self.assertEqual(set(ports), {20001, 20002})
+        self.assertEqual(ports[0::2], [ports[0]] * 2)
+        self.assertNotEqual(ports[0], ports[1])
+
+    def test_failover_on_connect_error(self):
+        self.two()
+        self.fake.script[("10.0.0.1", 20001)] = service._ConnectError
+        for _ in range(2):
+            self.assertEqual(self.get()[0], 200)
+        self.assertEqual({c[1] for c in self.fake.calls[-1:]}, {20002})
+        self.assertIn(20002, [c[1] for c in self.fake.calls])
+
+    def test_failover_after_send_error_for_get_only(self):
+        self.two()
+        self.fake.script[("10.0.0.1", 20001)] = service._SendError
+        for _ in range(2):
+            self.assertEqual(self.get()[0], 200)
+        self.fake.calls.clear()
+        self.fake.script[("10.0.0.2", 20002)] = service._SendError
+        self.assertEqual(self.get(method="POST", body=b"x")[0], 502)
+        self.assertEqual(len(self.fake.calls), 1)  # не отправлен второй раз
+
+    def test_post_retried_after_connect_error(self):
+        self.two()
+        self.fake.script[("10.0.0.1", 20001)] = service._ConnectError
+        self.fake.script[("10.0.0.2", 20002)] = service._ConnectError
+        self.assertEqual(self.get(method="POST", body=b"x")[0], 502)
+        self.assertEqual(len(self.fake.calls), 2)
+        self.fake.script[("10.0.0.2", 20002)] = (200, [], b"ok")
+        self.assertEqual(self.get(method="POST", body=b"abc", headers={"Content-Type": "a/b"})[0], 200)
+        last = self.fake.calls[-1]
+        self.assertEqual((last[2], last[5], last[4]["Content-Type"]), ("POST", b"abc", "a/b"))
+
+    def test_no_retry_after_response(self):
+        self.two()
+        self.fake.default = (500, [], b"boom")
+        status, _, data, _ = self.get()
+        self.assertEqual((status, data), (500, b"boom"))
+        self.assertEqual(len(self.fake.calls), 1)
 
     def test_503_when_no_replica(self):
-        self.assertEqual(self.get()[:2], (503, {"error": "no replica available"}))
+        self.assertEqual(self.get()[0], 503)
         self.replica("m1", checks=[0])
         self.replica("m2", state="stopped", checks=[1])
-        status, body, loc = self.get()
-        self.assertEqual((status, body, loc), (503, {"error": "no replica available"}, None))
+        status, ctype, data, _ = self.get()
+        self.assertEqual((status, json.loads(data)), (503, {"error": "no replica available"}))
+        self.assertEqual(self.fake.calls, [])
 
     def test_no_check_yet_is_not_available(self):
         self.replica("m1")
         self.assertEqual(self.get()[0], 503)
 
+    def test_bad_replicas_never_contacted(self):
+        self.replica("m1", port=20001, checks=[1, 0])  # последняя проверка неуспешна
+        self.replica("m2", port=20002, state="building", checks=[1])
+        self.assertEqual(self.get()[0], 503)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_all_fail_502(self):
+        self.two()
+        self.fake.default = service._ConnectError
+        status, _, data, _ = self.get()
+        self.assertEqual((status, json.loads(data)), (502, {"error": "bad gateway"}))
+        self.assertEqual(len(self.fake.calls), 2)
+
+    def test_body_error_502(self):
+        self.two()
+        self.fake.default = service._BodyError
+        self.assertEqual(self.get()[0], 502)
+        self.assertEqual(len(self.fake.calls), 1)
+
+    def test_head_has_no_body(self):
+        self.replica("m1", checks=[1])
+        self.fake.default = (200, [("Content-Length", "5"), ("Content-Type", "text/plain")], b"")
+        status, _, data, r = self.get(method="HEAD")
+        self.assertEqual((status, data, r.getheader("Content-Length")), (200, b"", "5"))
+        self.assertEqual(self.fake.calls[0][2], "HEAD")
+
+    def test_in_flight_limit(self):
+        self.replica("m1", checks=[1])
+        for _ in range(service.MAX_PROXY):
+            self.assertTrue(self.server.proxy_slots.acquire(blocking=False))
+        self.assertEqual(self.get()[0], 503)
+        self.assertEqual(self.fake.calls, [])
+        self.server.proxy_slots.release()
+        self.assertEqual(self.get()[0], 200)
+        end = time.monotonic() + 2  # слот возвращается чуть позже ответа клиенту
+        while not self.server.proxy_slots.acquire(blocking=False):
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.01)
+
+    def test_post_body_limit(self):
+        self.replica("m1", checks=[1])
+        self.assertEqual(self.get(method="POST", body=b"x" * (service.PROXY_BODY + 1))[0], 400)
+        self.assertEqual(self.get(method="POST", body=b"x" * service.PROXY_BODY)[0], 200)
+
+    def test_target_only_from_database(self):
+        self.replica("m1", port=20001, checks=[1])
+        self.get("/x", headers={"Host": "evil.example:1", "X-Forwarded-Host": "evil.example"})
+        host, port, _, target, headers, _ = self.fake.calls[0]
+        self.assertEqual((host, port, headers["Host"]), ("10.0.0.1", 20001, "10.0.0.1:20001"))
+        self.assertTrue(target.startswith("/"))
+
+    def test_no_connection_held_during_fetch(self):
+        self.replica("m1", checks=[1])
+
+        def fetch(*a):
+            conn = db.connect(self.db_path)  # запись не должна ждать блокировку прокси
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+            conn.close()
+            return 200, [], b"ok"
+        self.server.proxy_fetch = fetch
+        self.assertEqual(self.get()[0], 200)
+
     def test_404_unknown_and_bad_id(self):
         self.assertEqual(self.request("GET", f"/app/{'1' * 32}")[0], 404)
         self.assertEqual(self.request("GET", "/app/zz")[0], 404)
 
-    def test_location_has_no_line_breaks(self):
-        self.replica("m1", checks=[1])
-        _, _, _, r = self.request("GET", f"/app/{self.did}?x=%0d%0aSet-Cookie:a")
-        loc = r.getheader("Location")
-        self.assertEqual(loc, "http://10.0.0.1:20001/")
-        self.assertFalse(set(loc) & set("\r\n"))
+    def test_real_socket_round_trip(self):
+        import http.server
+
+        class Replica(http.server.BaseHTTPRequestHandler):
+            seen = {}
+
+            def do_GET(self):
+                Replica.seen = {"path": self.path, "host": self.headers["Host"],
+                                "xff": self.headers.get("X-Forwarded-For")}
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Set-Cookie", "k=v")
+                self.send_header("Content-Length", "5")
+                self.end_headers()
+                self.wfile.write(b"hello")
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Replica)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        port = srv.server_address[1]
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("UPDATE machine SET base_url = 'http://127.0.0.1' WHERE id = 'm1'")
+        self.server.allow_loopback = True
+        conn.close()
+        self.replica("m1", port=port, checks=[1])
+        self.server.proxy_fetch = service._fetch
+        status, ctype, data, r = self.get("/p/q?x=1", headers={"X-Forwarded-For": "9.9.9.9"})
+        self.assertEqual((status, ctype, data), (200, "text/plain", b"hello"))
         self.assertIsNone(r.getheader("Set-Cookie"))
+        self.assertEqual(Replica.seen, {"path": "/p/q?x=1", "host": "127.0.0.1:%d" % port, "xff": None})
+
+
+    # --- пределы времени и размера: настоящие сокеты ---
+
+    def replica_socket(self, serve):
+        """Копия на сыром сокете: serve(conn) пишет любой ответ."""
+        lsock = socket.socket()
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(8)
+        stop = threading.Event()
+
+        def loop():
+            lsock.settimeout(0.05)
+            while not stop.is_set():
+                try:
+                    c, _ = lsock.accept()
+                except OSError:
+                    continue
+                threading.Thread(target=self._serve_one, args=(serve, c, stop), daemon=True).start()
+        threading.Thread(target=loop, daemon=True).start()
+        self.addCleanup(lambda: (stop.set(), lsock.close()))
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("UPDATE machine SET base_url = 'http://127.0.0.1' WHERE id = 'm1'")
+        conn.close()
+        self.replica("m1", port=lsock.getsockname()[1], checks=[1])
+        self.server.allow_loopback = True
+        self.server.proxy_fetch = service._fetch
+
+    @staticmethod
+    def _serve_one(serve, c, stop):
+        try:
+            c.settimeout(5)
+            c.recv(65536)
+            serve(c, stop)
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def timed_get(self):
+        t = time.monotonic()
+        status = self.get()[0]
+        return status, time.monotonic() - t
+
+    def test_slow_headers_hit_budget(self):
+        def serve(c, stop):
+            for b in b"HTTP/1.1 200 OK\r\nX-A: " + b"a" * 1000:
+                if stop.is_set():
+                    return
+                c.sendall(bytes([b]))
+                time.sleep(0.1)
+        self.replica_socket(serve)
+        with mock.patch.object(service, "PROXY_BUDGET", 1.0), \
+                mock.patch.object(service, "PROXY_TIMEOUT", 5):
+            status, took = self.timed_get()
+        self.assertEqual(status, 502)
+        self.assertLess(took, 3)
+
+    def test_slow_body_hits_budget(self):
+        def serve(c, stop):
+            c.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")  # без Content-Length
+            while not stop.is_set():
+                c.sendall(b"x")
+                time.sleep(0.1)
+        self.replica_socket(serve)
+        with mock.patch.object(service, "PROXY_BUDGET", 1.0), \
+                mock.patch.object(service, "PROXY_TIMEOUT", 5):
+            status, took = self.timed_get()
+        self.assertEqual(status, 502)
+        self.assertLess(took, 3)
+
+    def test_truncated_body_502(self):
+        self.replica_socket(lambda c, stop: c.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nhello"))
+        self.assertEqual(self.get()[0], 502)
+
+    def test_body_over_cap_502(self):
+        def serve(c, stop):
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n" + b"x" * 1000)
+        self.replica_socket(serve)
+        self.assertEqual(self.get()[0], 200)
+        with mock.patch.object(service, "PROXY_CAP", 500):
+            self.assertEqual(self.get()[0], 502)
+
+    def test_head_with_declared_length_is_not_truncated(self):
+        self.replica_socket(lambda c, stop: c.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"))
+        status, _, data, r = self.get(method="HEAD")
+        self.assertEqual((status, data, r.getheader("Content-Length")), (200, b"", "100"))
+
+    def test_status_out_of_range_502(self):
+        self.two()
+        for status in (101, 102):
+            self.fake.default = (status, [], b"")
+            self.assertEqual(self.get()[0], 502, status)
+
+    # --- безопасность цели ---
+
+    def test_loopback_replica_refused_unless_allowed(self):
+        conn = db.connect(self.db_path)
+        with conn:
+            conn.execute("UPDATE machine SET base_url = 'http://127.0.0.1' WHERE id = 'm1'")
+        conn.close()
+        self.replica("m1", checks=[1])
+        self.assertEqual(self.get()[0], 503)
+        self.assertEqual(self.fake.calls, [])
+        self.server.allow_loopback = True
+        self.assertEqual(self.get()[0], 200)
+
+    def test_own_port_refused(self):
+        self.replica("m1", port=self.port, checks=[1])
+        self.assertEqual(self.get()[0], 503)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_replica_target_rules(self):
+        def res(*addrs):
+            return lambda host, port, type=0: [(2, 1, 6, "", (a, port)) for a in addrs]
+        t = service.replica_target
+        self.assertEqual(t("http://h", 20001, resolve=res("10.1.2.3")), ("10.1.2.3", "h:20001"))
+        for ok in ("172.16.0.1", "192.168.1.1", "100.64.0.1", "8.8.8.8", "2001:db8::1"):
+            self.assertIsNotNone(t("http://h", 20001, resolve=res(ok)), ok)
+        for bad in ("0.0.0.0", "::", "224.0.0.1", "ff02::1", "169.254.169.254", "fe80::1",
+                    "::ffff:169.254.169.254", "::ffff:127.0.0.1", "::ffff:0.0.0.0", "127.0.0.1", "::1"):
+            self.assertIsNone(t("http://h", 20001, resolve=res(bad)), bad)
+        self.assertIsNotNone(t("http://h", 20001, allow_loopback=True, resolve=res("127.0.0.1")))
+        self.assertIsNotNone(t("http://h", 20001, allow_loopback=True, resolve=res("::1")))
+        self.assertIsNone(t("http://h", 20001, allow_loopback=True, resolve=res("169.254.1.1")))
+        self.assertIsNone(t("http://h", 20001, resolve=res("10.0.0.1", "169.254.1.1")))  # любой плохой
+        self.assertIsNone(t("http://h", 20001, resolve=res()))
+        self.assertIsNone(t("http://h", 20001, own_port=20001, resolve=res("10.0.0.1")))
+        self.assertIsNone(t("http://h", 80, resolve=res("10.0.0.1")))
+
+        def boom(*a, **k):
+            raise socket.gaierror
+        self.assertIsNone(t("http://h", 20001, resolve=boom))
+        for url in ("https://h", "http://h:80", "http://h/x", "http://u@h", "http://h?q", "http://",
+                    "ftp://h", "http://h\n", "HTTP://h", 5, None):
+            self.assertIsNone(t(url, 20001, resolve=res("10.0.0.1")), url)
+        self.assertEqual(t("http://[2001:db8::5]", 20001, resolve=res("2001:db8::5")),
+                         ("2001:db8::5", "[2001:db8::5]:20001"))
+
+    def test_name_resolved_once(self):
+        calls = []
+
+        def res(host, port, type=0):
+            calls.append(host)
+            return [(2, 1, 6, "", ("10.0.0.9", port))]
+        self.assertEqual(service.replica_target("http://app.example", 20001, resolve=res)[0], "10.0.0.9")
+        self.assertEqual(calls, ["app.example"])
+
+    def test_register_base_url_forms(self):
+        for url in ("https://10.0.0.1", "http://10.0.0.1:8080", "http://10.0.0.1/x",
+                    "http://u:p@10.0.0.1", "http://10.0.0.1?x", "http://", "http://a b"):
+            status, _, data, _ = self.request("POST", "/machines", json.dumps(
+                {"price_zat_hour": 1, "base_url": url, "cpus": 1, "mem_mb": 1,
+                 "viewing_key": "k"}).encode())
+            self.assertEqual((status, json.loads(data)), (400, {"error": "bad base_url"}), url)
+
+    def test_loopback_flag_warns_and_is_wired(self):
+        import contextlib
+        import io
+        server = mock.MagicMock()
+        server.serve_forever.side_effect = KeyboardInterrupt
+        server.server_address = ("127.0.0.1", 1)
+        for flag in (False, True):
+            err = io.StringIO()
+            with mock.patch.object(service, "make_server", return_value=server) as ms, \
+                    mock.patch.object(service.threading, "Thread"), \
+                    mock.patch.object(service, "Wallet"), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                args = ["--wallet", "http://w", "--register-secret", "s"]
+                service.main(args + (["--allow-loopback-replicas"] if flag else []))
+            self.assertIs(ms.call_args[0][-1], flag)
+            self.assertEqual("loopback" in err.getvalue(), flag)
+
+    # --- общий origin ---
+
+    def test_cookie_not_forwarded_and_safe_headers_added(self):
+        self.replica("m1", checks=[1])
+        self.fake.default = (200, [("Set-Cookie", "a=1"), ("Service-Worker-Allowed", "/"),
+                                   ("Clear-Site-Data", '"cookies"'),
+                                   ("Strict-Transport-Security", "max-age=1"),
+                                   ("Content-Security-Policy", "default-src *"),
+                                   ("X-Content-Type-Options", "other"), ("ETag", '"e"')], b"x")
+        _, _, _, r = self.get(headers={"Cookie": "s=1"})
+        self.assertNotIn("Cookie", self.fake.calls[0][4])
+        for h in ("Set-Cookie", "Service-Worker-Allowed", "Clear-Site-Data",
+                  "Strict-Transport-Security"):
+            self.assertIsNone(r.getheader(h), h)
+        self.assertEqual(r.getheader("Content-Security-Policy"),
+                         "sandbox allow-scripts allow-forms allow-popups allow-modals")
+        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r.getheader("ETag"), '"e"')
+
+    def test_location_rewrite(self):
+        self.replica("m1", port=20001, checks=[1])
+        base = "/app/" + self.did
+        for given, want in (("/x?a=1", base + "/x?a=1"), ("/", base + "/"),
+                            ("//evil.example/x", "//evil.example/x"),
+                            ("http://10.0.0.1:20001/p/q?z=1#f", base + "/p/q?z=1#f"),
+                            ("http://10.0.0.1:20001", base),
+                            ("http://10.0.0.1:20002/p", "http://10.0.0.1:20002/p"),
+                            ("https://10.0.0.1:20001/p", "https://10.0.0.1:20001/p"),
+                            ("http://other.example/p", "http://other.example/p"),
+                            ("rel/x", "rel/x")):
+            self.fake.default = (302, [("Location", given)], b"")
+            _, _, _, r = self.get()
+            self.assertEqual(r.getheader("Location"), want, given)
+
+    # --- ресурсы ---
+
+    def test_slot_held_until_body_written(self):
+        self.replica("m1", checks=[1])
+        seen = []
+        orig = service.Handler._write_body
+
+        def spy(handler, payload):
+            seen.append((self.server.proxy_slots._value, dict(self.server.proxy_deploys)))
+            orig(handler, payload)
+        with mock.patch.object(service.Handler, "_write_body", spy):
+            self.assertEqual(self.get()[0], 200)
+        self.assertEqual(seen, [(service.MAX_PROXY - 1, {self.did: 1})])
+        deadline = time.monotonic() + 2
+        while self.server.proxy_deploys and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual((self.server.proxy_slots._value, self.server.proxy_deploys),
+                         (service.MAX_PROXY, {}))
+
+    def test_slot_released_on_failure(self):
+        self.two()
+        self.fake.default = service._ConnectError
+        self.assertEqual(self.get()[0], 502)
+        self.assertEqual((self.server.proxy_slots._value, self.server.proxy_deploys),
+                         (service.MAX_PROXY, {}))
+
+    def test_per_deploy_limit(self):
+        self.replica("m1", checks=[1])
+        for _ in range(service.MAX_PROXY_DEPLOY):
+            self.assertTrue(self.server.proxy_enter(self.did))
+        status, _, data, _ = self.get()
+        self.assertEqual((status, json.loads(data)), (503, {"error": "busy"}))
+        self.assertTrue(self.server.proxy_enter("cd" * 16))  # другой деплой не задет
+        self.server.proxy_leave(self.did)
+        self.assertEqual(self.get()[0], 200)
+
+    def test_head_error_has_no_body(self):
+        status, _, data, r = self.request("HEAD", f"/app/{'1' * 32}")
+        self.assertEqual((status, data), (404, b""))
+        self.assertIsNotNone(r.getheader("Content-Length"))
 
 
 class JobWallet:

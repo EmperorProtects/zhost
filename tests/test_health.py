@@ -19,6 +19,11 @@ class FakeWallet:
         return "u1%s%d" % (name, self.n)
 
 
+def resolve(host, port, type=0):
+    """Подмена getaddrinfo: mN.test -> 10.0.0.N."""
+    return [(2, 1, 6, "", ("10.0.0.%s" % host[1:host.index(".")], port))]
+
+
 class HealthBase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -70,14 +75,14 @@ class TestCheckHealth(HealthBase):
         self.replica("m2", state="stopped")
         self.replica("m3", port=None)
         seen = []
-        service.check_health(self.path, T0, fetch=lambda url: seen.append(url) or True)
-        self.assertEqual(seen, ["http://m1.test:20000/"])
+        service.check_health(self.path, T0, fetch=lambda url: seen.append(url) or True, resolve=resolve)
+        self.assertEqual(seen, ["http://10.0.0.1:20000/"])
         self.assertEqual([tuple(r) for r in self.rows()], [("m1", T0, 1)])
 
     def test_ok_true_false(self):
         self.replica("m1")
         self.replica("m2")
-        service.check_health(self.path, T0, fetch=lambda url: "m1" in url)
+        service.check_health(self.path, T0, fetch=lambda url: "10.0.0.1:" in url, resolve=resolve)
         self.assertEqual([tuple(r) for r in self.rows()], [("m1", T0, 1), ("m2", T0, 0)])
 
     def test_exception_is_failure_others_checked(self):
@@ -85,16 +90,16 @@ class TestCheckHealth(HealthBase):
         self.replica("m2")
 
         def fetch(url):
-            if "m1" in url:
+            if "10.0.0.1:" in url:
                 raise OSError("boom")
             return True
-        service.check_health(self.path, T0, fetch=fetch)
+        service.check_health(self.path, T0, fetch=fetch, resolve=resolve)
         self.assertEqual([tuple(r) for r in self.rows()], [("m1", T0, 0), ("m2", T0, 1)])
 
     def test_low_port_not_requested(self):
         self.replica("m1", port=80)
         seen = []
-        service.check_health(self.path, T0, fetch=lambda url: seen.append(url) or True)
+        service.check_health(self.path, T0, fetch=lambda url: seen.append(url) or True, resolve=resolve)
         self.assertEqual(seen, [])
         self.assertEqual(self.rows(), [])
 
@@ -105,7 +110,7 @@ class TestCheckHealth(HealthBase):
         self.checks("m3", [T0], ok=1)
         _, data = self.call(service.deploys_status, T0 + 1)
         self.assertEqual([r["available"] for r in data["replicas"]], [None, None, None])
-        service.check_health(self.path, T0, fetch=lambda url: "m1" in url)
+        service.check_health(self.path, T0, fetch=lambda url: "10.0.0.1:" in url, resolve=resolve)
         _, data = self.call(service.deploys_status, T0 + 1)
         self.assertEqual([r["available"] for r in data["replicas"]], [True, False, None])
 

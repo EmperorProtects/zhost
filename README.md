@@ -138,8 +138,18 @@ Known leaks, stated plainly:
 - **Prepayment risk.** A machine can take payment for a period and not do the work.
   The customer's loss is limited to one period; the next invoice excludes a machine
   that never answered checks.
-- **The deploy id is the only credential.** Anyone who learns it can see the status
-  and request invoices for that deploy.
+- **The deploy id is the only credential, and it is in the public link.** The single
+  address is `/app/<deploy id>`, so every visitor of the app learns the id and with it
+  can read the status, the invoice (payment addresses, amounts, machine addresses) and
+  the report, and request invoices for that deploy. A separate public id is not built.
+- **The viewing key travels in plain HTTP at registration.** Anyone on the network
+  path between the agent and the service can copy it and watch that wallet. In the
+  two-machine run the path was a private Tailscale network.
+- **The lightwalletd server** used by the wallets sees the IP address of the
+  customer's wallet when the payment is sent.
+- **The number of recipients leaks in part:** the size of a shielded transaction grows
+  with the number of outputs, so a payment to five machines looks different from a
+  payment to one.
 
 What is stored: the database has no viewing keys and no agent tokens (only a SHA-256
 hash of each token), no accounts, no IP addresses. The agent keeps its token in its
@@ -419,7 +429,30 @@ Other:
     but the owner's compute time is lost. A job that exits non-zero is not billed.
     There is no service-side timeout for a job whose machine went offline.
 
-After the hackathon: TLS and custom domains, access over Tor, escrow, hiding code from
+### Not a network without a centre
+
+zhost is one coordinator plus machines, not a peer-to-peer network. Money already
+bypasses the coordinator (customers pay owners directly), but the coordinator still
+holds the owners' viewing keys, hands out payment addresses, decides whether a payment
+counts, measures availability and computes shares. If it is down there are no new
+deploys or invoices; apps already paid for keep running until their deadline.
+
+Plan for taking that power away, none of it built:
+
+1. Each machine runs its own wallet, hands out its own fresh addresses and sees its
+   own payments. The coordinator stops holding viewing keys and stops seeing anyone's
+   payments. (The current wallet daemon, `zecd`, has no Windows build, which is one
+   reason this was not done for the two-machine run.)
+2. Payment in small portions as the work goes on, so a cheating side loses at most
+   one portion and no arbiter is needed. The existing extension flow is close to this.
+3. Availability measured by the customer or by several independent watchers instead
+   of one service.
+4. The machine list moves to a peer-to-peer directory.
+
+Open problems with no cheap answer: proving that a compute job was done correctly,
+escrow without a trusted party, and reputation that does not reveal payments.
+
+Also after the hackathon: TLS and custom domains, access over Tor, hiding code from
 the machine, closing outbound network access, quotas.
 
 ## Prior Work and AI Use
@@ -439,4 +472,4 @@ the machine, closing outbound network access, quotas.
 
 ## License
 
-Not yet chosen. There is no `LICENSE` file in the repository.
+MIT, see `LICENSE`.

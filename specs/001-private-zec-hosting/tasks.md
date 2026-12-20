@@ -73,7 +73,7 @@
 
 - [x] T014 [US2] Изоляция в `zhost/agent.py` с тестом в `tests/test_agent.py`: лимиты памяти, процессора и числа процессов, запрет повышения привилегий, сброс возможностей контейнера; файл токена создаётся с правами только для владельца; тест проверяет собранный список аргументов `docker run`
 - [x] T015 [US2] Срок без сервиса в `zhost/agent.py` с тестом в `tests/test_agent.py`: агент хранит `data-model.md` `replica.paid_until` у себя, останавливает копию по сроку при недоступном сервисе и после своего перезапуска (FR-012)
-- [ ] T016 [US2] РУЧНАЯ. Запустить агент на Windows-машине с Docker Desktop и пройти сценарий 2 из `specs/001-private-zec-hosting/quickstart.md` на двух машинах; расхождения записать в `specs/001-private-zec-hosting/research.md`
+- [x] T016 [US2] РУЧНАЯ. Запустить агент на Windows-машине с Docker Desktop и пройти сценарий 2 из `specs/001-private-zec-hosting/quickstart.md` на двух машинах; расхождения записать в `specs/001-private-zec-hosting/research.md`
 
 **Checkpoint**: сценарии 1 и 2 проходят на двух машинах. Этап 1 конституции пройден.
 

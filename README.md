@@ -341,8 +341,16 @@ in `specs/001-private-zec-hosting/quickstart.md`.
 Scope of what was verified:
 
 - **Testnet only.** No mainnet run. `zecd` supports testnet only.
-- **One Linux machine.** Service, agent, client and both wallet daemons ran on the
-  same host. `TODO(owner): confirm two-machine / Windows run`
+- **Two machines, once.** A Linux host (service, one agent, client, both wallet
+  daemons) and a Windows machine with Docker Desktop (second agent), connected over a
+  private Tailscale network. One deploy was built on both, both owners were paid in
+  one transaction, both copies answered and the single address alternated between
+  them. This was a single run, not repeated testing; the Windows firewall had to be
+  opened by hand for the app ports.
+- **Registering a machine twice with the same viewing key breaks its invoices.** The
+  wallet daemon refuses the second import without an error to the service, so no
+  invoice is ever issued for the new registration. This happened during the run and
+  was repaired by hand in the database. One viewing key = one registration.
 - Not run under Python 3.11 (developed on 3.14).
 
 Security and trust:
@@ -402,8 +410,11 @@ Other:
   - Verified live on testnet without a GPU (debug variable `ZHOST_NO_GPU_FLAG=1`
     drops `--gpus all`): job ran 5 s on a machine with power 2 at 60000 zatoshi/hour,
     invoice 167 zatoshi, result hidden before payment and shown 6 s after it.
-  - **Not verified:** `--gpus all` on a real video card and `nvidia-smi` detection.
-    `TODO(owner): confirm GPU run on the Windows machine`
+  - Verified once on a real card (Windows, Docker Desktop, GeForce RTX 2060 8 GB):
+    power 8 detected by `nvidia-smi` at registration, the example job ran 2 s,
+    invoice 267 zatoshi, `nvidia-smi` output released after payment. The first two
+    attempts failed inside Docker (`libnvidia-ml.so.1` not found) until the Windows
+    side was fixed; the agent only reports such a failure, it does not diagnose it.
   - The owner runs the job before being paid; a customer who never pays gets no output
     but the owner's compute time is lost. A job that exits non-zero is not billed.
     There is no service-side timeout for a job whose machine went offline.
@@ -421,7 +432,8 @@ the machine, closing outbound network access, quotas.
   participant's.
 - **Process:** Spec Kit (specification, then plan, then tasks; see
   `specs/001-private-zec-hosting/` and `.specify/memory/constitution.md`). Reviews and
-  security checks of each change were done by separate AI agents.
+  security checks by separate AI agents covered the base flow (deploy, payment,
+  extension); the stage 4 features (single address, GPU job) were not reviewed.
 - **Third-party software:** `zecd` (wallet) and Docker are used as external programs;
   no third-party code is included in this repository.
 
